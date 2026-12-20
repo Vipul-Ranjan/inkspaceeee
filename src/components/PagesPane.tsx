@@ -83,7 +83,7 @@ export function PagesPane() {
           Pages <span className="font-normal text-slate-400">{pages.length || ''}</span>
         </span>
         <Menu
-          align="right"
+          align="left"
           trigger={(open) => (
             <IconButton title="Add page" onClick={open} testid="add-page" className="!h-8 !w-8">
               <FilePlus2 size={17} />
