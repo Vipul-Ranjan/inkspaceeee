@@ -10,6 +10,8 @@ export interface WorkspaceNode {
   favorite?: boolean;
   background?: BackgroundKind; // legacy/simple style (kept for existing boards)
   bg?: BgSettings; // full background settings, set once the user customises
+  /** How a board's pages are arranged: one column (default) or one row, side by side. */
+  pageLayout?: 'vertical' | 'horizontal';
   createdAt: number;
   updatedAt: number;
   lastOpenedAt?: number;

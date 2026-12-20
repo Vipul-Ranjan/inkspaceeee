@@ -61,13 +61,22 @@ export function overlapping(p: AnyPage, elements: Record<string, CanvasElement>)
  * Lay pages out as one centred column in the given order, starting where the first page currently is.
  * `contents` maps page id → its content (computed before anything moved). Returns the moved elements.
  */
-function layout(order: AnyPage[], contents: Map<string, CanvasElement[]>, anchor?: { cx: number; y: number }): CanvasElement[] {
+/** The open board's page arrangement: 'vertical' (one column, default) or 'horizontal' (one row). */
+export function pageDirection(): 'vertical' | 'horizontal' {
+  const ws = useWorkspace.getState();
+  return (ws.currentBoardId && ws.nodes[ws.currentBoardId]?.pageLayout) || 'vertical';
+}
+
+function layout(order: AnyPage[], contents: Map<string, CanvasElement[]>, anchor?: { cx: number; y: number; left?: number }): CanvasElement[] {
   if (!order.length) return [];
-  const a = anchor ?? { cx: order[0].x + W(order[0]) / 2, y: order[0].y };
+  const a = anchor ?? { cx: order[0].x + W(order[0]) / 2, y: order[0].y, left: order[0].x };
+  const row = pageDirection() === 'horizontal';
   const out: CanvasElement[] = [];
   let y = a.y;
+  let x = a.left ?? a.cx - W(order[0]) / 2;
   for (const p of order) {
-    const nx = a.cx - W(p) / 2;
+    // column: pages centred under each other · row: pages side by side, tops aligned
+    const nx = row ? x : a.cx - W(p) / 2;
     const dx = nx - p.x, dy = y - p.y;
     if (Math.abs(dx) > 0.01 || Math.abs(dy) > 0.01) {
       out.push({ ...p, x: nx, y });
@@ -77,7 +86,8 @@ function layout(order: AnyPage[], contents: Map<string, CanvasElement[]>, anchor
     } else if (!(p.id in useBoard.getState().elements)) {
       out.push(p); // a new page that happens to be in place already
     }
-    y += H(p) + PAGE_GAP;
+    if (row) x += W(p) + PAGE_GAP;
+    else y += H(p) + PAGE_GAP;
   }
   return out;
 }
@@ -89,9 +99,28 @@ function contentsMap(pages: AnyPage[], elements: Record<string, CanvasElement>) 
 }
 
 function anchorOf(pages: AnyPage[]) {
-  if (pages.length) return { cx: pages[0].x + W(pages[0]) / 2, y: pages[0].y };
+  if (pages.length) return { cx: pages[0].x + W(pages[0]) / 2, y: pages[0].y, left: pages[0].x };
   const c = viewportCenter();
-  return { cx: c.x, y: c.y - 200 };
+  return { cx: c.x, y: c.y - 200, left: c.x - A4.w / 2 };
+}
+
+/**
+ * Arrange this board's pages top-to-bottom or side by side. Pages keep their order and their ink
+ * (only page records are written). The choice is stored on the board, so it syncs to other devices.
+ */
+export async function setPageLayout(dir: 'vertical' | 'horizontal') {
+  const ws = useWorkspace.getState();
+  const id = ws.currentBoardId;
+  if (!id || pageDirection() === dir) return;
+  const st = useBoard.getState();
+  const pages = orderedPages(st.elements);
+  const cnv = document.querySelector('[data-testid="canvas"]') as HTMLElement | null;
+  const cur = currentPage(pages, st.camera, cnv?.clientWidth ?? 800, cnv?.clientHeight ?? 600);
+  await ws.update(id, { pageLayout: dir });
+  if (!pages.length) return;
+  st.commit(layout(pages, contentsMap(pages, st.elements), anchorOf(pages)));
+  const moved = cur ? (useBoard.getState().elements[cur.id] as AnyPage | undefined) : undefined;
+  if (moved) goToPage(moved);
 }
 
 const lowestZ = () => Math.min(0, ...Object.values(useBoard.getState().elements).map((e) => e.z)) - 1;

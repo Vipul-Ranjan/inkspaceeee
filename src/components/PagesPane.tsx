@@ -1,11 +1,12 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowDown, ArrowUp, CloudUpload, ChevronFirst, ChevronLast, ChevronLeft, ChevronRight, Copy, Download, FileDown, FilePlus2, FileUp, MoreHorizontal, PanelLeftClose, Paintbrush, Pencil, RotateCcw, Trash2,
+  ArrowDown, ArrowUp, Columns3, Rows3, CloudUpload, ChevronFirst, ChevronLast, ChevronLeft, ChevronRight, Copy, Download, FileDown, FilePlus2, FileUp, MoreHorizontal, PanelLeftClose, Paintbrush, Pencil, RotateCcw, Trash2,
 } from 'lucide-react';
 import { useBoard } from '../store/board';
+import { useWorkspace } from '../store/workspace';
 import type { BgSettings, CanvasElement } from '../types';
 import {
-  addBlankPage, currentPage, deletePages, downloadOriginalPdf, duplicatePage, exportPagesPdf, goToPage, isPage, missingPdfPages, orderedPages, pageThumbnail, renamePage, reorderPage, restorePdfPages, setPageBg, type AnyPage,
+  addBlankPage, setPageLayout, currentPage, deletePages, downloadOriginalPdf, duplicatePage, exportPagesPdf, goToPage, isPage, missingPdfPages, orderedPages, pageThumbnail, renamePage, reorderPage, restorePdfPages, setPageBg, type AnyPage,
 } from '../lib/pages';
 import { elementBounds } from '../lib/geometry';
 import { Button, IconButton, Menu, MenuItem, MenuSep, Modal, cx } from './ui';
@@ -43,6 +44,7 @@ export function PagesPane() {
   const elements = useBoard((s) => s.elements);
   const camera = useBoard((s) => s.camera);
   const pages = useMemo(() => orderedPages(elements), [elements]);
+  const direction = useWorkspace((s) => (s.currentBoardId && s.nodes[s.currentBoardId]?.pageLayout) || 'vertical');
   const [sigs, setSigs] = useState<Map<string, number>>(new Map());
   const [confirm, setConfirm] = useState<AnyPage | null>(null);
   const [bgFor, setBgFor] = useState<string | null>(null);
@@ -99,6 +101,14 @@ export function PagesPane() {
               <MenuItem onClick={() => (close(), addBlankPage({ where, bg: { kind: 'graph', paper: '#ffffff' } }))}>Graph page</MenuItem>
               <MenuItem onClick={() => (close(), addBlankPage({ where, bg: { kind: 'cornell', paper: '#ffffff' } }))}>Cornell notes page</MenuItem>
               <MenuItem onClick={() => (close(), addBlankPage({ where, landscape: true, bg: { kind: 'plain', paper: '#ffffff' } }))}>Blank page (landscape)</MenuItem>
+              <MenuSep />
+              <div className="px-2.5 pb-1 pt-1.5 text-[11px] text-slate-400">Arrange pages</div>
+              <MenuItem icon={<Rows3 size={14} />} hint={direction === 'vertical' ? '✓' : undefined} onClick={() => (close(), setPageLayout('vertical'))}>
+                <span data-testid="layout-vertical">Top to bottom</span>
+              </MenuItem>
+              <MenuItem icon={<Columns3 size={14} />} hint={direction === 'horizontal' ? '✓' : undefined} onClick={() => (close(), setPageLayout('horizontal'))}>
+                <span data-testid="layout-horizontal">Side by side</span>
+              </MenuItem>
               <MenuSep />
               <MenuItem icon={<FileUp size={14} />} onClick={async () => {
                 close();
