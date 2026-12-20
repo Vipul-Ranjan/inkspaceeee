@@ -1,0 +1,838 @@
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Layer, Rect, Shape, Stage, Transformer } from 'react-konva';
+import Konva from 'konva';
+import { sortedElements, useBoard } from '../store/board';
+import { useWorkspace } from '../store/workspace';
+import type { Camera, CanvasElement, ShapeElement, StrokeElement, StrokeKind } from '../types';
+import { clamp, elementBounds, hitTest, intersects, splitStroke, strokePath, uid, type Rect as R } from '../lib/geometry';
+import { ElementNode, displayColor } from './ElementNode';
+import { stageRef, useLive } from './liveStore';
+import { TextEditor } from './TextEditor';
+import { insertImageFiles } from '../lib/insert';
+import { importPdfFile } from '../lib/pdf';
+
+Konva.dragButtons = [0];
+Konva.hitOnDragEnabled = false;
+
+type Mode = null | 'draw' | 'shape' | 'erase' | 'pan' | 'marquee' | 'laser' | 'pinch';
+
+interface Gesture {
+  mode: Mode;
+  pointerId: number;
+  startX: number; // world
+  startY: number;
+  lastSX: number; // screen
+  lastSY: number;
+  camStart?: Camera;
+  stroke?: { kind: StrokeKind; points: number[]; color: string; size: number; opacity: number; pressure: boolean };
+  eraseBefore?: Map<string, CanvasElement>;
+  eraseCreated?: Set<string>;
+  shift?: boolean;
+}
+
+const MIN_SCALE = 0.05;
+const MAX_SCALE = 8;
+
+export function BoardCanvas() {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const liveLayerRef = useRef<Konva.Layer>(null);
+  const trRef = useRef<Konva.Transformer>(null);
+  const [size, setSize] = useState({ w: 800, h: 600 });
+  const g = useRef<Gesture>({ mode: null, pointerId: -1, startX: 0, startY: 0, lastSX: 0, lastSY: 0 });
+  const touches = useRef(new Map<number, { x: number; y: number }>());
+  const pinch = useRef<{ d: number; mx: number; my: number; cam: Camera } | null>(null);
+  const spaceDown = useRef(false);
+  const laser = useRef<{ x: number; y: number; t: number }[]>([]);
+  const laserRaf = useRef(0);
+
+  const elements = useBoard((s) => s.elements);
+  const selected = useBoard((s) => s.selected);
+  const tool = useBoard((s) => s.tool);
+  const camera = useBoard((s) => s.camera);
+  const background = useBoard((s) => s.background);
+  const editingId = useBoard((s) => s.editingId);
+  const dark = useWorkspace((s) => s.theme === 'dark');
+
+  // ---------- sizing ----------
+  useLayoutEffect(() => {
+    const el = containerRef.current!;
+    const ro = new ResizeObserver(() => setSize({ w: el.clientWidth, h: el.clientHeight }));
+    ro.observe(el);
+    setSize({ w: el.clientWidth, h: el.clientHeight });
+    return () => ro.disconnect();
+  }, []);
+
+  // ---------- visible elements (viewport culling) ----------
+  const sorted = useMemo(() => sortedElements(elements), [elements]);
+  const boundsCache = useRef(new Map<string, { u: number; b: R }>());
+  const viewport = useMemo(() => {
+    const m = 200 / camera.scale;
+    return { x: -camera.x / camera.scale - m, y: -camera.y / camera.scale - m, w: size.w / camera.scale + 2 * m, h: size.h / camera.scale + 2 * m };
+  }, [camera, size]);
+  const visible = useMemo(() => {
+    const cache = boundsCache.current;
+    return sorted.filter((e) => {
+      let c = cache.get(e.id);
+      if (!c || c.u !== e.updatedAt) {
+        c = { u: e.updatedAt, b: elementBounds(e) };
+        cache.set(e.id, c);
+      }
+      return intersects(c.b, viewport) || selected.includes(e.id);
+    });
+  }, [sorted, viewport, selected]);
+
+  // In dark mode ink is lightened for contrast – except where it sits on a white PDF page, image or sticky.
+  const onLight = useMemo(() => {
+    const set = new Set<string>();
+    if (!dark) return set;
+    const lights = visible.filter((e) => e.type === 'pdfpage' || e.type === 'image' || e.type === 'sticky').map((e) => ({ z: e.z, b: boundsCache.current.get(e.id)!.b }));
+    if (!lights.length) return set;
+    for (const e of visible) {
+      if (e.type === 'pdfpage' || e.type === 'image' || e.type === 'sticky') continue;
+      const b = boundsCache.current.get(e.id)?.b;
+      if (b && lights.some((l) => l.z < e.z && intersects(l.b, b))) set.add(e.id);
+    }
+    return set;
+  }, [visible, dark]);
+
+  // ---------- helpers ----------
+  const toWorld = useCallback((sx: number, sy: number) => {
+    const c = useBoard.getState().camera;
+    return { x: (sx - c.x) / c.scale, y: (sy - c.y) / c.scale };
+  }, []);
+  const localXY = (e: PointerEvent | WheelEvent | DragEvent) => {
+    const r = containerRef.current!.getBoundingClientRect();
+    return { sx: e.clientX - r.left, sy: e.clientY - r.top };
+  };
+  const zoomAt = useCallback((sx: number, sy: number, factor: number) => {
+    const c = useBoard.getState().camera;
+    const scale = clamp(c.scale * factor, MIN_SCALE, MAX_SCALE);
+    const wx = (sx - c.x) / c.scale, wy = (sy - c.y) / c.scale;
+    useBoard.getState().setCamera({ scale, x: sx - wx * scale, y: sy - wy * scale });
+  }, []);
+
+  // ---------- transformer attachment ----------
+  useEffect(() => {
+    const tr = trRef.current;
+    const stage = stageRef.current;
+    if (!tr || !stage) return;
+    const nodes = tool === 'select' ? selected.map((id) => stage.findOne('#' + id)).filter((n): n is Konva.Node => !!n) : [];
+    tr.nodes(nodes);
+    const types = selected.map((id) => elements[id]?.type);
+    tr.keepRatio(types.some((t) => t === 'image' || t === 'pdfpage' || t === 'text'));
+    tr.enabledAnchors(
+      types.length === 1 && (types[0] === 'line' || types[0] === 'arrow')
+        ? ['top-left', 'top-right', 'bottom-left', 'bottom-right']
+        : ['top-left', 'top-center', 'top-right', 'middle-right', 'middle-left', 'bottom-left', 'bottom-center', 'bottom-right'],
+    );
+    tr.getLayer()?.batchDraw();
+  }, [selected, elements, tool, visible]);
+
+  // redraw hit graph when interactivity changes so the first click after a tool switch lands
+  useEffect(() => {
+    stageRef.current?.getLayers()[0]?.draw();
+  }, [tool]);
+
+  // ---------- live layer drawing (in-progress strokes, laser, cursor) ----------
+  const drawLive = useCallback(() => liveLayerRef.current?.batchDraw(), []);
+
+  // ---------- pointer handling (native, for stylus fidelity) ----------
+  useEffect(() => {
+    const el = containerRef.current!;
+
+    const isTouch = (e: PointerEvent) => e.pointerType === 'touch';
+    const penEraser = (e: PointerEvent) => e.pointerType === 'pen' && (e.button === 5 || (e.buttons & 32) === 32);
+
+    const startPan = (e: PointerEvent, sx: number, sy: number) => {
+      g.current = { ...g.current, mode: 'pan', pointerId: e.pointerId, lastSX: sx, lastSY: sy };
+      el.style.cursor = 'grabbing';
+    };
+
+    const onDown = (e: PointerEvent) => {
+      if ((e.target as HTMLElement).closest('[data-overlay]')) return;
+      const st = useBoard.getState();
+      const { sx, sy } = localXY(e);
+
+      if (isTouch(e)) {
+        touches.current.set(e.pointerId, { x: sx, y: sy });
+        if (touches.current.size === 2) {
+          // second finger: cancel any single-finger gesture and pinch
+          cancelGesture();
+          const [a, b] = [...touches.current.values()];
+          pinch.current = { d: Math.hypot(a.x - b.x, a.y - b.y), mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2, cam: st.camera };
+          g.current.mode = 'pinch';
+          return;
+        }
+        if (touches.current.size > 2) return;
+        // Palm rejection: in pen-only mode a single finger pans instead of drawing.
+        if (st.penOnly && st.tool !== 'select') return startPan(e, sx, sy);
+      }
+      // a pen touching down ends any accidental palm pan
+      if (e.pointerType === 'pen' && g.current.mode === 'pan' && g.current.pointerId !== e.pointerId) cancelGesture();
+      if (g.current.mode && g.current.mode !== 'pan') return;
+
+      if (e.button === 1 || spaceDown.current || st.tool === 'hand' || (e.button === 2 && e.pointerType === 'mouse')) {
+        e.preventDefault();
+        return startPan(e, sx, sy);
+      }
+      if (st.editingId) return; // clicking outside the editor blurs it first
+
+      const w = toWorld(sx, sy);
+      const tool = penEraser(e) ? 'eraser' : st.tool;
+
+      if (tool === 'select') {
+        const stage = stageRef.current!;
+        const hit = stage.getIntersection({ x: sx, y: sy });
+        if (hit && (hit.findAncestor('.element') || hit.findAncestor('Transformer') || hit.getParent()?.className === 'Transformer')) return; // Konva handles
+        // Fallback geometric hit-test (Konva's hit canvas can lag a frame right after a tool switch)
+        const tol = 4 / st.camera.scale;
+        const geo = Object.values(st.elements)
+          .filter((x) => !x.locked && hitTest(x, w.x, w.y, tol))
+          .sort((a, b) => b.z - a.z)[0];
+        if (geo) {
+          st.setSelected(e.shiftKey ? [...new Set([...st.selected, geo.id])] : st.selected.includes(geo.id) ? st.selected : [geo.id]);
+          stage.findOne('#' + geo.id)?.startDrag();
+          return;
+        }
+        if (!e.shiftKey) st.setSelected([]);
+        g.current = { mode: 'marquee', pointerId: e.pointerId, startX: w.x, startY: w.y, lastSX: sx, lastSY: sy, shift: e.shiftKey };
+        el.setPointerCapture(e.pointerId);
+        return;
+      }
+
+      el.setPointerCapture(e.pointerId);
+      const realPressure = e.pointerType === 'pen' && e.pressure > 0 && e.pressure !== 0.5;
+
+      if (tool === 'pen' || tool === 'pencil' || tool === 'highlighter') {
+        const s = st.styles[tool];
+        g.current = {
+          mode: 'draw',
+          pointerId: e.pointerId,
+          startX: w.x,
+          startY: w.y,
+          lastSX: sx,
+          lastSY: sy,
+          stroke: {
+            kind: tool,
+            points: [w.x, w.y, e.pointerType === 'pen' ? e.pressure || 0.5 : 0.5],
+            color: s.color,
+            size: s.size,
+            opacity: tool === 'highlighter' ? 0.4 : tool === 'pencil' ? 0.9 : 1,
+            pressure: realPressure || e.pointerType === 'pen',
+          },
+        };
+        drawLive();
+        return;
+      }
+      if (tool === 'eraser') {
+        g.current = { mode: 'erase', pointerId: e.pointerId, startX: w.x, startY: w.y, lastSX: sx, lastSY: sy, eraseBefore: new Map(), eraseCreated: new Set() };
+        eraseAt(w.x, w.y);
+        return;
+      }
+      if (tool === 'laser') {
+        g.current = { mode: 'laser', pointerId: e.pointerId, startX: w.x, startY: w.y, lastSX: sx, lastSY: sy };
+        laser.current.push({ x: w.x, y: w.y, t: performance.now() });
+        runLaser();
+        return;
+      }
+      if (tool === 'text') {
+        const s = st.styles.text;
+        const draft: CanvasElement = { id: uid(), boardId: st.boardId!, type: 'text', x: w.x, y: w.y - s.size * 0.65, rotation: 0, scaleX: 1, scaleY: 1, z: st.nextZ(), updatedAt: 0, text: '', width: 360, fontSize: s.size, color: s.color };
+        el.releasePointerCapture(e.pointerId);
+        useBoard.setState({ draft, editingId: draft.id });
+        return;
+      }
+      if (tool === 'sticky') {
+        const sticky: CanvasElement = { id: uid(), boardId: st.boardId!, type: 'sticky', x: w.x - 100, y: w.y - 100, rotation: 0, scaleX: 1, scaleY: 1, z: st.nextZ(), updatedAt: 0, text: '', width: 200, height: 200, fill: st.stickyColor, fontSize: 20 };
+        el.releasePointerCapture(e.pointerId);
+        useBoard.setState({ draft: sticky, editingId: sticky.id, tool: 'select' });
+        return;
+      }
+      // shapes & lines
+      g.current = { mode: 'shape', pointerId: e.pointerId, startX: w.x, startY: w.y, lastSX: sx, lastSY: sy };
+    };
+
+    const onMove = (e: PointerEvent) => {
+      const { sx, sy } = localXY(e);
+      const st = useBoard.getState();
+      const gs = g.current;
+
+      if (isTouch(e) && touches.current.has(e.pointerId)) {
+        touches.current.set(e.pointerId, { x: sx, y: sy });
+        if (gs.mode === 'pinch' && pinch.current && touches.current.size >= 2) {
+          const [a, b] = [...touches.current.values()];
+          const d = Math.hypot(a.x - b.x, a.y - b.y);
+          const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+          const p = pinch.current;
+          const scale = clamp(p.cam.scale * (d / p.d), MIN_SCALE, MAX_SCALE);
+          const wx = (p.mx - p.cam.x) / p.cam.scale, wy = (p.my - p.cam.y) / p.cam.scale;
+          st.setCamera({ scale, x: mx - wx * scale, y: my - wy * scale });
+          return;
+        }
+      }
+
+      // eraser/pen hover cursor
+      if (!gs.mode || gs.mode === 'erase') {
+        if (st.tool === 'eraser' || penEraser(e)) {
+          const w = toWorld(sx, sy);
+          useLive.getState().set({ cursor: { x: w.x, y: w.y, r: st.eraserSize / 2 / st.camera.scale } });
+        } else if (useLive.getState().cursor) useLive.getState().set({ cursor: null });
+      }
+
+      if (gs.pointerId !== e.pointerId || !gs.mode) return;
+
+      if (gs.mode === 'pan') {
+        const c = st.camera;
+        st.setCamera({ ...c, x: c.x + sx - gs.lastSX, y: c.y + sy - gs.lastSY });
+        gs.lastSX = sx;
+        gs.lastSY = sy;
+        return;
+      }
+
+      const evts = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [];
+      const samples = evts.length ? evts : [e];
+
+      if (gs.mode === 'draw' && gs.stroke) {
+        const r = containerRef.current!.getBoundingClientRect();
+        const pts = gs.stroke.points;
+        const minDist = 0.6 / st.camera.scale;
+        if (gs.stroke.kind === 'highlighter' && (st.straightHighlight || e.shiftKey)) {
+          const end = toWorld(e.clientX - r.left, e.clientY - r.top);
+          gs.stroke.points = straightLine(gs.startX, gs.startY, end.x, end.y, st.background === 'lines');
+          drawLive();
+          return;
+        }
+        for (const ce of samples) {
+          const w = toWorld(ce.clientX - r.left, ce.clientY - r.top);
+          const lx = pts[pts.length - 3], ly = pts[pts.length - 2];
+          if (Math.hypot(w.x - lx, w.y - ly) < minDist) continue;
+          pts.push(w.x, w.y, ce.pointerType === 'pen' ? ce.pressure || 0.5 : 0.5);
+        }
+        drawLive();
+        return;
+      }
+      const w = toWorld(sx, sy);
+      if (gs.mode === 'erase') {
+        const r = containerRef.current!.getBoundingClientRect();
+        const step = st.eraserSize / 3 / st.camera.scale;
+        for (const ce of samples) {
+          const cw = toWorld(ce.clientX - r.left, ce.clientY - r.top);
+          // fill gaps between pointer samples so fast swipes don't skip ink
+          const dist = Math.hypot(cw.x - gs.startX, cw.y - gs.startY);
+          const n = Math.min(50, Math.floor(dist / step));
+          for (let i = 1; i <= n; i++) eraseAt(gs.startX + ((cw.x - gs.startX) * i) / (n + 1), gs.startY + ((cw.y - gs.startY) * i) / (n + 1));
+          eraseAt(cw.x, cw.y);
+          gs.startX = cw.x;
+          gs.startY = cw.y;
+        }
+        return;
+      }
+      if (gs.mode === 'laser') {
+        laser.current.push({ x: w.x, y: w.y, t: performance.now() });
+        return;
+      }
+      if (gs.mode === 'marquee') {
+        useLive.getState().set({ marquee: normRect(gs.startX, gs.startY, w.x, w.y) });
+        return;
+      }
+      if (gs.mode === 'shape') {
+        useLive.getState().set({ preview: buildShape(gs.startX, gs.startY, w.x, w.y, e.shiftKey, 'preview') });
+      }
+    };
+
+    const onUp = (e: PointerEvent) => {
+      if (isTouch(e)) {
+        touches.current.delete(e.pointerId);
+        if (g.current.mode === 'pinch') {
+          if (touches.current.size < 2) {
+            pinch.current = null;
+            g.current.mode = null;
+          }
+          return;
+        }
+      }
+      const gs = g.current;
+      if (gs.pointerId !== e.pointerId || !gs.mode) return;
+      const st = useBoard.getState();
+      try {
+        el.releasePointerCapture(e.pointerId);
+      } catch {
+        /* not captured */
+      }
+
+      if (gs.mode === 'draw' && gs.stroke) {
+        const s = gs.stroke;
+        const ox = s.points[0], oy = s.points[1];
+        const rel = s.points.map((v, i) => (i % 3 === 0 ? round(v - ox) : i % 3 === 1 ? round(v - oy) : round(v, 3)));
+        const stroke: StrokeElement = {
+          id: uid(), boardId: st.boardId!, type: 'stroke', kind: s.kind, x: ox, y: oy, rotation: 0, scaleX: 1, scaleY: 1,
+          z: s.kind === 'highlighter' ? lowestZ() : st.nextZ(), updatedAt: 0, points: rel, color: s.color, size: s.size, opacity: s.opacity, pressure: s.pressure,
+        };
+        st.commit([stroke]);
+      } else if (gs.mode === 'erase') {
+        finishErase();
+      } else if (gs.mode === 'marquee') {
+        const m = useLive.getState().marquee;
+        if (m && (m.w > 2 / st.camera.scale || m.h > 2 / st.camera.scale)) {
+          const ids = Object.values(st.elements).filter((x) => !x.locked && intersects(elementBounds(x), m)).map((x) => x.id);
+          st.setSelected(gs.shift ? [...new Set([...st.selected, ...ids])] : ids);
+        }
+        useLive.getState().set({ marquee: null });
+      } else if (gs.mode === 'shape') {
+        const w = toWorld(localXY(e).sx, localXY(e).sy);
+        const shape = buildShape(gs.startX, gs.startY, w.x, w.y, e.shiftKey, uid());
+        useLive.getState().set({ preview: null });
+        if (shape) st.commit([shape]);
+      } else if (gs.mode === 'pan') {
+        el.style.cursor = '';
+      }
+      g.current = { ...g.current, mode: null, pointerId: -1, stroke: undefined };
+      drawLive();
+    };
+
+    function cancelGesture() {
+      const gs = g.current;
+      if (gs.mode === 'erase') finishErase();
+      g.current = { ...gs, mode: null, pointerId: -1, stroke: undefined };
+      useLive.getState().set({ preview: null, marquee: null });
+      el.style.cursor = '';
+      drawLive();
+    }
+
+    function lowestZ() {
+      let min = 0;
+      for (const x of Object.values(useBoard.getState().elements)) if (x.type !== 'pdfpage' && x.type !== 'image' && x.z < min) min = x.z;
+      // highlighter goes under ink but above pdf pages/images
+      const pdfMax = Math.max(-1e9, ...Object.values(useBoard.getState().elements).filter((x) => x.type === 'pdfpage' || x.type === 'image').map((x) => x.z));
+      return pdfMax > -1e9 ? pdfMax + 0.5 : min - 1;
+    }
+
+    function eraseAt(wx: number, wy: number) {
+      const st = useBoard.getState();
+      const gs = g.current;
+      const r = st.eraserSize / 2 / st.camera.scale;
+      const els = st.elements;
+      let next: Record<string, CanvasElement> | null = null;
+      for (const x of Object.values(els)) {
+        if (x.locked || x.type === 'pdfpage') continue;
+        if (st.eraserMode === 'point' && x.type === 'stroke') {
+          if (!hitTest(x, wx, wy, r)) continue;
+          const runs = splitStroke(x, wx, wy, r);
+          if (!runs) continue;
+          next ??= { ...els };
+          if (!gs.eraseBefore!.has(x.id) && !gs.eraseCreated!.has(x.id)) gs.eraseBefore!.set(x.id, x);
+          delete next[x.id];
+          for (const run of runs) {
+            const nid = uid();
+            gs.eraseCreated!.add(nid);
+            next[nid] = { ...x, id: nid, points: run, updatedAt: Date.now() };
+          }
+        } else if (hitTest(x, wx, wy, r)) {
+          next ??= { ...els };
+          if (!gs.eraseCreated!.has(x.id)) gs.eraseBefore!.set(x.id, x);
+          delete next[x.id];
+        }
+      }
+      if (next) useBoard.setState({ elements: next });
+      useLive.getState().set({ cursor: { x: wx, y: wy, r } });
+    }
+
+    function finishErase() {
+      const gs = g.current;
+      const st = useBoard.getState();
+      if (!gs.eraseBefore || (!gs.eraseBefore.size && !gs.eraseCreated?.size)) return;
+      const before: Record<string, CanvasElement | null> = {};
+      const after: CanvasElement[] = [];
+      for (const [id, b] of gs.eraseBefore) {
+        before[id] = b;
+        after.push({ ...b, deleted: true } as CanvasElement);
+      }
+      for (const id of gs.eraseCreated!) {
+        const cur = st.elements[id];
+        if (cur) {
+          before[id] = null;
+          after.push(cur);
+        }
+      }
+      // restore originals in the map so commit() computes a clean diff, then commit
+      const restored = { ...st.elements };
+      for (const [id, b] of gs.eraseBefore) restored[id] = b;
+      useBoard.setState({ elements: restored });
+      st.commit(after, { before });
+      gs.eraseBefore = new Map();
+      gs.eraseCreated = new Set();
+    }
+
+    function runLaser() {
+      cancelAnimationFrame(laserRaf.current);
+      const tick = () => {
+        const now = performance.now();
+        laser.current = laser.current.filter((p) => now - p.t < 900);
+        drawLive();
+        if (laser.current.length || g.current.mode === 'laser') laserRaf.current = requestAnimationFrame(tick);
+      };
+      laserRaf.current = requestAnimationFrame(tick);
+    }
+
+    const onWheel = (e: WheelEvent) => {
+      if ((e.target as HTMLElement).closest('[data-overlay]')) return;
+      e.preventDefault();
+      const { sx, sy } = localXY(e);
+      if (e.ctrlKey || e.metaKey) {
+        zoomAt(sx, sy, Math.exp(-e.deltaY * (e.deltaMode === 1 ? 0.05 : 0.0025) * (e.ctrlKey && !e.metaKey && Math.abs(e.deltaY) < 50 ? 4 : 1)));
+      } else {
+        const c = useBoard.getState().camera;
+        const dx = e.shiftKey && !e.deltaX ? e.deltaY : e.deltaX;
+        const dy = e.shiftKey && !e.deltaX ? 0 : e.deltaY;
+        useBoard.getState().setCamera({ ...c, x: c.x - dx, y: c.y - dy });
+      }
+    };
+    const onLeave = () => useLive.getState().set({ cursor: null });
+    const noMenu = (e: Event) => e.preventDefault();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code === 'Space' && !isTyping(e)) {
+        spaceDown.current = true;
+        el.style.cursor = 'grab';
+        e.preventDefault();
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space') {
+        spaceDown.current = false;
+        el.style.cursor = '';
+      }
+    };
+
+    el.addEventListener('pointerdown', onDown);
+    el.addEventListener('pointermove', onMove);
+    el.addEventListener('pointerup', onUp);
+    el.addEventListener('pointercancel', onUp);
+    el.addEventListener('pointerleave', onLeave);
+    el.addEventListener('wheel', onWheel, { passive: false });
+    el.addEventListener('contextmenu', noMenu);
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      el.removeEventListener('pointerdown', onDown);
+      el.removeEventListener('pointermove', onMove);
+      el.removeEventListener('pointerup', onUp);
+      el.removeEventListener('pointercancel', onUp);
+      el.removeEventListener('pointerleave', onLeave);
+      el.removeEventListener('wheel', onWheel);
+      el.removeEventListener('contextmenu', noMenu);
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
+  }, [toWorld, zoomAt, drawLive]);
+
+  // ---------- Konva-level selection / drag / transform ----------
+  const onStagePointerDown = (e: Konva.KonvaEventObject<PointerEvent>) => {
+    const st = useBoard.getState();
+    if (st.tool !== 'select' || spaceDown.current || e.evt.button !== 0) return;
+    const group = e.target.findAncestor('.element', true) as Konva.Node | undefined;
+    if (!group) return;
+    const id = group.id();
+    if (e.evt.shiftKey) st.setSelected(st.selected.includes(id) ? st.selected.filter((s) => s !== id) : [...st.selected, id]);
+    else if (!st.selected.includes(id)) st.setSelected([id]);
+  };
+
+  const onDragEnd = useCallback(() => {
+    const st = useBoard.getState();
+    const stage = stageRef.current!;
+    const changed: CanvasElement[] = [];
+    for (const id of st.selected) {
+      const n = stage.findOne('#' + id);
+      const el = st.elements[id];
+      if (n && el && (n.x() !== el.x || n.y() !== el.y)) changed.push({ ...el, x: n.x(), y: n.y() });
+    }
+    if (changed.length) st.commit(changed);
+  }, []);
+  const onDragStart = useCallback((e: Konva.KonvaEventObject<DragEvent>) => {
+    const st = useBoard.getState();
+    const id = e.target.id();
+    if (!st.selected.includes(id)) st.setSelected([id]);
+  }, []);
+  const onDblClick = useCallback((id: string) => {
+    const st = useBoard.getState();
+    const el = st.elements[id];
+    if (st.tool === 'select' && el && (el.type === 'text' || el.type === 'sticky' || el.type === 'rect' || el.type === 'ellipse' || el.type === 'diamond')) {
+      useBoard.setState({ editingId: id, selected: [] });
+    }
+  }, []);
+
+  const onTransformEnd = () => {
+    const st = useBoard.getState();
+    const tr = trRef.current!;
+    const changed: CanvasElement[] = [];
+    for (const n of tr.nodes()) {
+      const el = st.elements[n.id()];
+      if (!el) continue;
+      const sx = n.scaleX(), sy = n.scaleY();
+      const base = { ...el, x: n.x(), y: n.y(), rotation: n.rotation() } as CanvasElement;
+      if (base.type === 'rect' || base.type === 'ellipse' || base.type === 'diamond' || base.type === 'sticky' || base.type === 'image' || base.type === 'pdfpage') {
+        base.width = Math.max(8, base.width * Math.abs(sx));
+        base.height = Math.max(8, base.height * Math.abs(sy));
+        base.scaleX = 1;
+        base.scaleY = 1;
+      } else if (base.type === 'text') {
+        base.width = Math.max(40, base.width * Math.abs(sx));
+        base.fontSize = Math.max(6, round(base.fontSize * Math.abs(sy), 1));
+        base.scaleX = 1;
+        base.scaleY = 1;
+      } else {
+        base.scaleX = sx;
+        base.scaleY = sy;
+      }
+      n.scaleX(base.scaleX);
+      n.scaleY(base.scaleY);
+      changed.push(base);
+    }
+    if (changed.length) st.commit(changed);
+  };
+
+  // ---------- drag & drop files ----------
+  const onDrop = async (e: React.DragEvent) => {
+    e.preventDefault();
+    const files = [...e.dataTransfer.files];
+    if (!files.length) return;
+    const r = containerRef.current!.getBoundingClientRect();
+    const at = toWorld(e.clientX - r.left, e.clientY - r.top);
+    for (const f of files) {
+      if (f.type === 'application/pdf') await importPdfFile(f, at);
+    }
+    await insertImageFiles(files.filter((f) => f.type.startsWith('image/')), at);
+  };
+
+  const cursor =
+    tool === 'hand' ? 'grab' : tool === 'select' ? 'default' : tool === 'text' ? 'text' : tool === 'eraser' ? 'none' : tool === 'laser' ? 'pointer' : 'crosshair';
+
+  const bg = backgroundStyle(background, camera, dark);
+  const drawable = tool !== 'select';
+
+  return (
+    <div
+      ref={containerRef}
+      className="absolute inset-0 overflow-hidden select-none"
+      style={{ ...bg, cursor, touchAction: 'none' }}
+      onDragOver={(e) => e.preventDefault()}
+      onDrop={onDrop}
+      data-testid="canvas"
+    >
+      <Stage
+        ref={(s) => {
+          stageRef.current = s;
+        }}
+        width={size.w}
+        height={size.h}
+        x={camera.x}
+        y={camera.y}
+        scaleX={camera.scale}
+        scaleY={camera.scale}
+        onPointerDown={onStagePointerDown}
+      >
+        <Layer listening={!drawable}>
+          {visible.map((el) => (
+            <ElementNode
+              key={el.id}
+              el={el}
+              dark={dark && !onLight.has(el.id)}
+              editing={editingId === el.id}
+              listening={!drawable && !el.locked}
+              draggable={!drawable && !el.locked && selected.includes(el.id)}
+              onDragStart={onDragStart}
+              onDragEnd={onDragEnd}
+              onDblClick={onDblClick}
+            />
+          ))}
+          <Transformer
+            ref={trRef}
+            rotateEnabled
+            rotationSnaps={[0, 45, 90, 135, 180, 225, 270, 315]}
+            rotationSnapTolerance={4}
+            anchorSize={9}
+            anchorCornerRadius={5}
+            anchorStroke="#6366f1"
+            borderStroke="#6366f1"
+            borderStrokeWidth={1.5}
+            padding={4}
+            ignoreStroke
+            shouldOverdrawWholeArea
+            onTransformEnd={onTransformEnd}
+            onDragEnd={onDragEnd}
+            boundBoxFunc={(o, n) => (Math.abs(n.width) < 6 || Math.abs(n.height) < 6 ? o : n)}
+          />
+        </Layer>
+        <Layer ref={liveLayerRef} listening={false}>
+          <Shape
+            sceneFunc={(ctx) => {
+              const c = ctx._context;
+              const s = g.current.stroke;
+              if (s && s.points.length) {
+                c.save();
+                c.globalAlpha = s.opacity;
+                c.fillStyle = displayColor(s.color, dark);
+                c.fill(strokePath({ id: 'live', updatedAt: 0, points: s.points, kind: s.kind, size: s.size, pressure: s.pressure }, true));
+                c.restore();
+              }
+              const pts = laser.current;
+              if (pts.length > 1) {
+                const now = performance.now();
+                const sc = useBoard.getState().camera.scale;
+                c.save();
+                c.lineCap = 'round';
+                c.lineJoin = 'round';
+                for (let i = 1; i < pts.length; i++) {
+                  const a = 1 - (now - pts[i].t) / 900;
+                  c.strokeStyle = `rgba(239,68,68,${Math.max(0, a)})`;
+                  c.lineWidth = (6 * Math.max(0.2, a)) / sc;
+                  c.beginPath();
+                  c.moveTo(pts[i - 1].x, pts[i - 1].y);
+                  c.lineTo(pts[i].x, pts[i].y);
+                  c.stroke();
+                }
+                c.restore();
+              }
+            }}
+          />
+          <LiveOverlay dark={dark} />
+        </Layer>
+      </Stage>
+      <TextEditor />
+    </div>
+  );
+}
+
+function LiveOverlay({ dark }: { dark: boolean }) {
+  const preview = useLive((s) => s.preview);
+  const marquee = useLive((s) => s.marquee);
+  const cursor = useLive((s) => s.cursor);
+  const scale = useBoard((s) => s.camera.scale);
+  return (
+    <>
+      {preview && <ElementNode el={preview} draggable={false} listening={false} dark={dark} />}
+      {marquee && <Rect x={marquee.x} y={marquee.y} width={marquee.w} height={marquee.h} fill="rgba(99,102,241,0.08)" stroke="#6366f1" strokeWidth={1 / scale} dash={[4 / scale, 4 / scale]} />}
+      {cursor && (
+        <Shape
+          sceneFunc={(ctx) => {
+            const c = ctx._context;
+            c.beginPath();
+            c.arc(cursor.x, cursor.y, cursor.r, 0, Math.PI * 2);
+            c.fillStyle = dark ? 'rgba(255,255,255,0.15)' : 'rgba(0,0,0,0.06)';
+            c.fill();
+            c.lineWidth = 1 / scale;
+            c.strokeStyle = dark ? '#e5e7eb' : '#374151';
+            c.stroke();
+          }}
+        />
+      )}
+    </>
+  );
+}
+
+// ---------- shape construction ----------
+function buildShape(x1: number, y1: number, x2: number, y2: number, shift: boolean, id: string): CanvasElement | null {
+  const st = useBoard.getState();
+  const tool = st.tool;
+  const s = st.styles.shape;
+  const base = { id, boardId: st.boardId!, rotation: 0, scaleX: 1, scaleY: 1, z: st.nextZ(), updatedAt: 0 };
+  const isClick = Math.hypot(x2 - x1, y2 - y1) * st.camera.scale < 4;
+  if (tool === 'line' || tool === 'arrow') {
+    if (isClick) return id === 'preview' ? null : null;
+    let dx = x2 - x1, dy = y2 - y1;
+    if (shift) {
+      const ang = Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) * (Math.PI / 4);
+      const len = Math.hypot(dx, dy);
+      dx = Math.cos(ang) * len;
+      dy = Math.sin(ang) * len;
+    }
+    return { ...base, type: tool, x: x1, y: y1, points: [0, 0, round(dx), round(dy)], color: s.color, size: s.size };
+  }
+  if (tool === 'rect' || tool === 'ellipse' || tool === 'diamond') {
+    let w = x2 - x1, h = y2 - y1;
+    if (isClick) {
+      w = 160;
+      h = tool === 'rect' ? 100 : 120;
+      if (id === 'preview') return null;
+      return { ...base, type: tool, x: x1 - w / 2, y: y1 - h / 2, width: w, height: h, stroke: s.color, fill: st.fill, size: s.size } as ShapeElement;
+    }
+    if (shift) {
+      const m = Math.max(Math.abs(w), Math.abs(h));
+      w = Math.sign(w || 1) * m;
+      h = Math.sign(h || 1) * m;
+    }
+    const r = normRect(x1, y1, x1 + w, y1 + h);
+    return { ...base, type: tool, x: r.x, y: r.y, width: Math.max(2, r.w), height: Math.max(2, r.h), stroke: s.color, fill: st.fill, size: s.size } as ShapeElement;
+  }
+  return null;
+}
+
+function normRect(x1: number, y1: number, x2: number, y2: number): R {
+  return { x: Math.min(x1, x2), y: Math.min(y1, y2), w: Math.abs(x2 - x1), h: Math.abs(y2 - y1) };
+}
+export const RULE_GAP = 32; // notebook line spacing (world units)
+export const MARGIN_X = 64; // red margin line position (world units)
+
+/**
+ * Ruler-straight highlighter: near-horizontal drags snap flat, and on a ruled board the line
+ * snaps onto the writing line it started on. Points are densely sampled so the partial eraser works.
+ */
+function straightLine(x1: number, y1: number, x2: number, y2: number, ruled: boolean): number[] {
+  const ang = (Math.atan2(y2 - y1, x2 - x1) * 180) / Math.PI;
+  const nearFlat = Math.abs(ang) < 10 || Math.abs(Math.abs(ang) - 180) < 10;
+  let sy = y1, ey = y2;
+  if (nearFlat) {
+    if (ruled) {
+      // centre of the writing band the stroke started in (text sits just above each rule)
+      const band = Math.floor((y1 + 1) / RULE_GAP);
+      sy = band * RULE_GAP + RULE_GAP / 2 - 1;
+    }
+    ey = sy;
+  }
+  const len = Math.hypot(x2 - x1, ey - sy);
+  const n = Math.max(1, Math.ceil(len / 4));
+  const out: number[] = [];
+  for (let i = 0; i <= n; i++) out.push(x1 + ((x2 - x1) * i) / n, sy + ((ey - sy) * i) / n, 0.5);
+  return out;
+}
+
+const round = (v: number, d = 2) => Math.round(v * 10 ** d) / 10 ** d;
+
+export function isTyping(e: KeyboardEvent) {
+  const t = e.target as HTMLElement;
+  return t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable);
+}
+
+function backgroundStyle(kind: string, c: Camera, dark: boolean): React.CSSProperties {
+  const base = dark ? '#0f1115' : '#f8fafc';
+  const ink = dark ? 'rgba(255,255,255,0.09)' : 'rgba(15,23,42,0.10)';
+  const step = 24 * c.scale;
+  let s = step;
+  while (s < 12) s *= 2; // keep pattern readable when zoomed out
+  const pos = `${c.x}px ${c.y}px`;
+  if (kind === 'dots')
+    return { backgroundColor: base, backgroundImage: `radial-gradient(${ink} ${Math.max(1, 1.2 * Math.min(1.5, c.scale))}px, transparent 0)`, backgroundSize: `${s}px ${s}px`, backgroundPosition: pos };
+  if (kind === 'grid')
+    return {
+      backgroundColor: base,
+      backgroundImage: `linear-gradient(${ink} 1px, transparent 1px), linear-gradient(90deg, ${ink} 1px, transparent 1px)`,
+      backgroundSize: `${s}px ${s}px`,
+      backgroundPosition: pos,
+    };
+  if (kind === 'lines') {
+    // Ruled notebook: blue lines every RULE_GAP world units + red margin line at x = MARGIN_X
+    let ls = RULE_GAP * c.scale;
+    while (ls < 8) ls *= 2;
+    const mx = c.x + MARGIN_X * c.scale;
+    const rule = dark ? 'rgba(96,165,250,0.22)' : 'rgba(59,130,246,0.28)';
+    const margin = dark ? 'rgba(248,113,113,0.45)' : 'rgba(239,68,68,0.55)';
+    const mw = Math.max(1, 1.5 * Math.min(1, c.scale));
+    return {
+      backgroundColor: dark ? '#111318' : '#fdfdf8',
+      backgroundImage: `linear-gradient(90deg, transparent ${mx}px, ${margin} ${mx}px, ${margin} ${mx + mw}px, transparent ${mx + mw}px), linear-gradient(${rule} 1px, transparent 1px)`,
+      backgroundSize: `100% 100%, 100% ${ls}px`,
+      backgroundPosition: `0 0, 0 ${c.y + (RULE_GAP - 1) * c.scale}px`,
+      backgroundRepeat: 'no-repeat, repeat',
+    };
+  }
+  return { backgroundColor: base };
+}
