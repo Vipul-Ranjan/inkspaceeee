@@ -1,5 +1,6 @@
 import { getStroke } from 'perfect-freehand';
 import type { CanvasElement, StrokeElement, StrokeKind } from '../types';
+import { calligraphyPath, variantOptions, type InkVariant } from './inks';
 
 export interface Rect {
   x: number;
@@ -39,14 +40,19 @@ export function flatToTriples(points: number[]): number[][] {
 }
 
 const pathCache = new Map<string, Path2D>();
-export function strokePath(el: Pick<StrokeElement, 'id' | 'updatedAt' | 'points' | 'kind' | 'size' | 'pressure'>, live = false): Path2D {
-  const key = `${el.id}:${el.updatedAt}:${el.points.length}`;
+export function strokePath(el: Pick<StrokeElement, 'id' | 'updatedAt' | 'points' | 'kind' | 'size' | 'pressure' | 'variant'>, live = false): Path2D {
+  const key = `${el.id}:${el.updatedAt}:${el.points.length}:${el.variant ?? ''}`;
   if (!live) {
     const c = pathCache.get(key);
     if (c) return c;
   }
-  const outline = getStroke(flatToTriples(el.points), { ...strokeOptions(el.kind, el.size, el.pressure), last: !live });
-  const p = new Path2D(outlineToSvg(outline));
+  const variant = el.variant as InkVariant | undefined;
+  let p: Path2D;
+  if (variant === 'calligraphy') p = calligraphyPath(el.points, el.size);
+  else {
+    const opts = variantOptions(variant, el.size, el.pressure) ?? strokeOptions(el.kind, el.size, el.pressure);
+    p = new Path2D(outlineToSvg(getStroke(flatToTriples(el.points), { ...opts, last: !live })));
+  }
   if (!live) {
     if (pathCache.size > 5000) pathCache.clear();
     pathCache.set(key, p);

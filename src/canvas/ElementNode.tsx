@@ -3,6 +3,7 @@ import { Arrow, Ellipse, Group, Image as KImage, Line, Rect, Shape, Text } from 
 import type Konva from 'konva';
 import type { CanvasElement, StrokeElement } from '../types';
 import { strokePath } from '../lib/geometry';
+import { inkFill, type InkVariant } from '../lib/inks';
 import { useAssetImage } from '../lib/assets';
 import { usePdfPageImage } from '../lib/pdfRender';
 import type { PdfPageElement } from '../types';
@@ -35,7 +36,7 @@ function StrokeShape({ el, dark }: { el: StrokeElement; dark: boolean }) {
       perfectDrawEnabled={false}
       sceneFunc={(ctx) => {
         const c = ctx._context;
-        c.fillStyle = displayColor(el.color, dark);
+        c.fillStyle = inkFill(c, displayColor(el.color, dark), el.kind, el.variant as InkVariant | undefined);
         c.fill(strokePath(el));
       }}
       hitFunc={(ctx, shape) => {

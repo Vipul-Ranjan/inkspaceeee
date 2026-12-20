@@ -14,6 +14,15 @@ interface HistoryEntry {
 export interface ToolStyle {
   color: string;
   size: number;
+  /** Pen/pencil type (lib/inks.ts). */
+  variant?: string;
+  /** 0 = off … 10 = strongest smoothing of hand wobble. */
+  stabilizer?: number;
+}
+export interface LaserPrefs {
+  /** How long the trail stays visible, in ms. 0 = until the next laser stroke (or Esc). */
+  duration: number;
+  color: string;
 }
 
 export const PALETTE = ['#111827', '#ef4444', '#f97316', '#eab308', '#22c55e', '#06b6d4', '#3b82f6', '#8b5cf6', '#ec4899', '#ffffff'];
@@ -62,6 +71,7 @@ interface BoardState {
   cursor: CursorPrefs;
   stylus: StylusPrefs;
   pen: PenPrefs;
+  laser: LaserPrefs;
   camera: Camera;
   undoStack: HistoryEntry[];
   redoStack: HistoryEntry[];
@@ -72,7 +82,7 @@ interface BoardState {
   version: number; // bumps on every change, for snapshotting
 
   load: (boardId: string, bg?: { bg: BgSettings; custom: boolean }) => Promise<void>;
-  setPrefs: <K extends 'cursor' | 'stylus' | 'pen'>(key: K, patch: Partial<BoardState[K]>) => void;
+  setPrefs: <K extends 'cursor' | 'stylus' | 'pen' | 'laser'>(key: K, patch: Partial<BoardState[K]>) => void;
   /** Apply local edits (adds undo entry unless history=false). Deleted elements are passed with deleted:true. */
   commit: (els: CanvasElement[], opts?: { history?: boolean; merge?: boolean; before?: Record<string, CanvasElement | null> }) => void;
   /** Apply edits from the cloud without touching undo history or the outbox. */
@@ -135,12 +145,12 @@ export const useBoard = create<BoardState>((set, get) => ({
   elements: {},
   selected: [],
   tool: 'pen',
-  styles: savedPrefs.styles ?? {
-    pen: { color: '#111827', size: 4 },
-    pencil: { color: '#374151', size: 2 },
-    highlighter: { color: '#fde047', size: 18 },
-    shape: { color: '#111827', size: 2 },
-    text: { color: '#111827', size: 22 },
+  styles: {
+    pen: { color: '#111827', size: 4, variant: 'classic', stabilizer: 2, ...(savedPrefs.styles?.pen ?? {}) },
+    pencil: { color: '#374151', size: 2, variant: 'medium', stabilizer: 2, ...(savedPrefs.styles?.pencil ?? {}) },
+    highlighter: { color: '#fde047', size: 18, stabilizer: 3, ...(savedPrefs.styles?.highlighter ?? {}) },
+    shape: { color: '#111827', size: 2, ...(savedPrefs.styles?.shape ?? {}) },
+    text: { color: '#111827', size: 22, ...(savedPrefs.styles?.text ?? {}) },
   },
   fill: 'transparent',
   stickyColor: STICKY_COLORS[0],
@@ -153,6 +163,7 @@ export const useBoard = create<BoardState>((set, get) => ({
   showPages: savedPrefs.showPages ?? true,
   cursor: { style: 'crosshair', stylusStyle: 'same', size: 16, color: '#111827', brushCircle: true, ...(savedPrefs.cursor ?? {}) },
   stylus: { barrel: 'eraser', second: 'eraser', longPress: 'lasso', doubleTap: 'toggle-eraser', ...(savedPrefs.stylus ?? {}) },
+  laser: { duration: 900, color: '#ef4444', ...(savedPrefs.laser ?? {}) },
   pen: { sensitivity: 1, curve: 'linear', fingerMode: savedPrefs.penOnly ? 'navigate' : 'draw', palmRejection: true, ...(savedPrefs.pen ?? {}) },
   camera: { x: 0, y: 0, scale: 1 },
   undoStack: [],
@@ -346,7 +357,7 @@ function saveCamDebounced(id: string, c: Camera) {
 
 function persistPrefs() {
   const s = useBoard.getState();
-  localStorage.setItem('ink.prefs', JSON.stringify({ styles: s.styles, eraserMode: s.eraserMode, eraserSize: s.eraserSize, straightHighlight: s.straightHighlight, showPages: s.showPages, cursor: s.cursor, stylus: s.stylus, pen: s.pen }));
+  localStorage.setItem('ink.prefs', JSON.stringify({ styles: s.styles, eraserMode: s.eraserMode, eraserSize: s.eraserSize, straightHighlight: s.straightHighlight, showPages: s.showPages, cursor: s.cursor, stylus: s.stylus, pen: s.pen, laser: s.laser }));
 }
 
 // Flush immediately when the tab is hidden / closed so a refresh never loses strokes.

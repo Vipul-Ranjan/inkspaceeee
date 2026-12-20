@@ -64,6 +64,8 @@ export interface StrokeElement extends BaseElement {
   size: number;
   opacity: number;
   pressure: boolean; // true = real stylus pressure was recorded
+  /** Pen/pencil type (see lib/inks.ts). Missing on older strokes, which keep their original look. */
+  variant?: string;
 }
 
 export interface LineElement extends BaseElement {

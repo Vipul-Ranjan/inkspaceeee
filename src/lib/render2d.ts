@@ -2,6 +2,7 @@ import type { BgSettings, CanvasElement } from '../types';
 import { elementBounds, strokePath, unionBounds, type Rect } from './geometry';
 import { loadImage } from './assets';
 import { pdfPageImage } from './pdfRender';
+import { inkFill, type InkVariant } from './inks';
 import { drawPattern } from './patterns';
 
 /**
@@ -76,7 +77,7 @@ function drawOne(ctx: CanvasRenderingContext2D, e: CanvasElement, imgs: Map<stri
   switch (e.type) {
     case 'stroke':
       ctx.globalAlpha = e.opacity;
-      ctx.fillStyle = e.color;
+      ctx.fillStyle = inkFill(ctx, e.color, e.kind, e.variant as InkVariant | undefined);
       ctx.fill(strokePath(e));
       break;
     case 'line':

@@ -10,7 +10,8 @@ import { stageRef, useLive } from './liveStore';
 import { TextEditor } from './TextEditor';
 import { insertImageFiles } from '../lib/insert';
 import { importPdfFile } from '../lib/pdf';
-import { cssBackground, rulingOf } from '../lib/patterns';
+import { cssBackground, hexToRgb, rulingOf } from '../lib/patterns';
+import { inkFill, inkOpacity, type InkVariant } from '../lib/inks';
 import { INSTANT_ACTIONS, recordPen, shapePressure } from '../lib/stylus';
 import type { StylusAction, Tool } from '../types';
 
@@ -27,7 +28,9 @@ interface Gesture {
   lastSX: number; // screen
   lastSY: number;
   camStart?: Camera;
-  stroke?: { kind: StrokeKind; points: number[]; color: string; size: number; opacity: number; pressure: boolean };
+  stroke?: { kind: StrokeKind; points: number[]; color: string; size: number; opacity: number; pressure: boolean; variant?: string };
+  /** stabilizer: smoothed pen position + the real last position (to catch up on lift) */
+  smooth?: { x: number; y: number; p: number; k: number; kp: number; rx: number; ry: number; rp: number };
   eraseBefore?: Map<string, CanvasElement>;
   eraseCreated?: Set<string>;
   shift?: boolean;
@@ -49,7 +52,8 @@ export function BoardCanvas() {
   const touches = useRef(new Map<number, { x: number; y: number }>());
   const pinch = useRef<{ d: number; mx: number; my: number; cam: Camera } | null>(null);
   const spaceDown = useRef(false);
-  const laser = useRef<{ x: number; y: number; t: number }[]>([]);
+  const laser = useRef<{ x: number; y: number; t: number; s: number }[]>([]);
+  const laserStroke = useRef(0);
   const laserRaf = useRef(0);
   const lassoPts = useRef<number[]>([]);
   const lastPenAt = useRef(0);
@@ -259,8 +263,13 @@ export function BoardCanvas() {
 
       if (tool === 'pen' || tool === 'pencil' || tool === 'highlighter') {
         const s = st.styles[tool];
+        const variant = tool === 'highlighter' ? undefined : s.variant;
+        const p0 = isPen ? shapePressure(e.pressure || 0.5, st.pen) : 0.5;
+        // stabilizer: each new point moves only part of the way towards the pen (0 = off, 10 = strongest)
+        const stab = Math.max(0, Math.min(10, s.stabilizer ?? 0));
         g.current = {
           mode: 'draw',
+          smooth: { x: w.x, y: w.y, p: p0, k: 1 - stab * 0.085, kp: 1 - stab * 0.05, rx: w.x, ry: w.y, rp: p0 },
           pointerId: e.pointerId,
           startX: w.x,
           startY: w.y,
@@ -268,11 +277,12 @@ export function BoardCanvas() {
           lastSY: sy,
           stroke: {
             kind: tool,
-            points: [w.x, w.y, isPen ? shapePressure(e.pressure || 0.5, st.pen) : 0.5],
+            points: [w.x, w.y, p0],
             color: s.color,
             size: s.size,
-            opacity: tool === 'highlighter' ? 0.4 : tool === 'pencil' ? 0.9 : 1,
+            opacity: inkOpacity(tool, variant as InkVariant | undefined),
             pressure: isPen,
+            variant,
           },
           ...down,
         };
@@ -286,7 +296,9 @@ export function BoardCanvas() {
       }
       if (tool === 'laser') {
         g.current = { mode: 'laser', pointerId: e.pointerId, startX: w.x, startY: w.y, lastSX: sx, lastSY: sy };
-        laser.current.push({ x: w.x, y: w.y, t: performance.now() });
+        if (st.laser.duration === 0) laser.current = []; // "until next stroke": the new stroke replaces the old one
+        laserStroke.current++;
+        laser.current.push({ x: w.x, y: w.y, t: performance.now(), s: laserStroke.current });
         runLaser();
         return;
       }
@@ -380,11 +392,25 @@ export function BoardCanvas() {
           drawLive();
           return;
         }
+        const sm = gs.smooth;
         for (const ce of samples) {
           const w = toWorld(ce.clientX - r.left, ce.clientY - r.top);
+          const pr = ce.pointerType === 'pen' ? shapePressure(ce.pressure || 0.5, st.pen) : 0.5;
+          let x = w.x, y = w.y, pp = pr;
+          if (sm) {
+            sm.rx = w.x;
+            sm.ry = w.y;
+            sm.rp = pr;
+            sm.x += (w.x - sm.x) * sm.k;
+            sm.y += (w.y - sm.y) * sm.k;
+            sm.p += (pr - sm.p) * sm.kp;
+            x = sm.x;
+            y = sm.y;
+            pp = sm.p;
+          }
           const lx = pts[pts.length - 3], ly = pts[pts.length - 2];
-          if (Math.hypot(w.x - lx, w.y - ly) < minDist) continue;
-          pts.push(w.x, w.y, ce.pointerType === 'pen' ? shapePressure(ce.pressure || 0.5, st.pen) : 0.5);
+          if (Math.hypot(x - lx, y - ly) < minDist) continue;
+          pts.push(x, y, pp);
         }
         drawLive();
         return;
@@ -406,7 +432,7 @@ export function BoardCanvas() {
         return;
       }
       if (gs.mode === 'laser') {
-        laser.current.push({ x: w.x, y: w.y, t: performance.now() });
+        laser.current.push({ x: w.x, y: w.y, t: performance.now(), s: laserStroke.current });
         return;
       }
       if (gs.mode === 'marquee') {
@@ -443,11 +469,23 @@ export function BoardCanvas() {
 
       if (gs.mode === 'draw' && gs.stroke) {
         const s = gs.stroke;
+        const sm = gs.smooth;
+        if (sm) {
+          // the pen's real lift-off position
+          const up = toWorld(localXY(e).sx, localXY(e).sy);
+          sm.rx = up.x;
+          sm.ry = up.y;
+        }
+        if (sm && sm.k < 1 && s.kind !== 'highlighter' && Math.hypot(sm.rx - sm.x, sm.ry - sm.y) > 0.5) {
+          // the smoothed line lags behind the pen: finish it where the pen was lifted
+          for (let i = 1; i <= 4; i++) s.points.push(sm.x + ((sm.rx - sm.x) * i) / 4, sm.y + ((sm.ry - sm.y) * i) / 4, sm.p + ((sm.rp - sm.p) * i) / 4);
+        }
         const ox = s.points[0], oy = s.points[1];
         const rel = s.points.map((v, i) => (i % 3 === 0 ? round(v - ox) : i % 3 === 1 ? round(v - oy) : round(v, 3)));
         const stroke: StrokeElement = {
           id: uid(), boardId: st.boardId!, type: 'stroke', kind: s.kind, x: ox, y: oy, rotation: 0, scaleX: 1, scaleY: 1,
           z: s.kind === 'highlighter' ? lowestZ() : st.nextZ(), updatedAt: 0, points: rel, color: s.color, size: s.size, opacity: s.opacity, pressure: s.pressure,
+          ...(s.variant ? { variant: s.variant } : {}),
         };
         st.commit([stroke]);
       } else if (gs.mode === 'erase') {
@@ -613,7 +651,13 @@ export function BoardCanvas() {
       cancelAnimationFrame(laserRaf.current);
       const tick = () => {
         const now = performance.now();
-        laser.current = laser.current.filter((p) => now - p.t < 900);
+        const dur = useBoard.getState().laser.duration;
+        if (dur > 0) laser.current = laser.current.filter((p) => now - p.t < dur);
+        // a trail that stays until the next stroke needs no animation once the pen is lifted
+        if (dur === 0 && g.current.mode !== 'laser') {
+          drawLive();
+          return;
+        }
         drawLive();
         if (laser.current.length || g.current.mode === 'laser') laserRaf.current = requestAnimationFrame(tick);
       };
@@ -636,6 +680,10 @@ export function BoardCanvas() {
     const onLeave = () => useLive.getState().set({ cursor: null });
     const noMenu = (e: Event) => e.preventDefault();
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && laser.current.length) {
+        laser.current = [];
+        drawLive();
+      }
       if (e.code === 'Space' && !isTyping(e)) {
         spaceDown.current = true;
         el.style.cursor = 'grab';
@@ -820,8 +868,8 @@ export function BoardCanvas() {
               if (s && s.points.length) {
                 c.save();
                 c.globalAlpha = s.opacity;
-                c.fillStyle = displayColor(s.color, dark);
-                c.fill(strokePath({ id: 'live', updatedAt: 0, points: s.points, kind: s.kind, size: s.size, pressure: s.pressure }, true));
+                c.fillStyle = inkFill(c, displayColor(s.color, dark), s.kind, s.variant as InkVariant | undefined);
+                c.fill(strokePath({ id: 'live', updatedAt: 0, points: s.points, kind: s.kind, size: s.size, pressure: s.pressure, variant: s.variant }, true));
                 c.restore();
               }
               const lp = lassoPts.current;
@@ -843,13 +891,18 @@ export function BoardCanvas() {
               const pts = laser.current;
               if (pts.length > 1) {
                 const now = performance.now();
-                const sc = useBoard.getState().camera.scale;
+                const { camera, laser: lp } = useBoard.getState();
+                const sc = camera.scale;
+                const rgb = hexToRgb(lp.color) ?? [239, 68, 68];
                 c.save();
                 c.lineCap = 'round';
                 c.lineJoin = 'round';
+                c.shadowColor = lp.color;
+                c.shadowBlur = 8;
                 for (let i = 1; i < pts.length; i++) {
-                  const a = 1 - (now - pts[i].t) / 900;
-                  c.strokeStyle = `rgba(239,68,68,${Math.max(0, a)})`;
+                  if (pts[i].s !== pts[i - 1].s) continue; // don't join separate laser strokes
+                  const a = lp.duration > 0 ? 1 - (now - pts[i].t) / lp.duration : 1;
+                  c.strokeStyle = `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${Math.max(0, a)})`;
                   c.lineWidth = (6 * Math.max(0.2, a)) / sc;
                   c.beginPath();
                   c.moveTo(pts[i - 1].x, pts[i - 1].y);

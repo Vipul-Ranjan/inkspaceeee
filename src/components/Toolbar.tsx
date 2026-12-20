@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
-  ArrowUpRight, ChevronDown, Circle, Diamond, Eraser, FileUp, Grid3x3, Hand, Highlighter, ImagePlus, Lasso, Minus, MousePointer2, Pen, Pencil, Redo2, Ruler, Square, StickyNote, Type, Undo2, Zap, BookOpen,
+  ArrowUpRight, ChevronDown, Waves, Circle, Diamond, Eraser, FileUp, Grid3x3, Hand, Highlighter, ImagePlus, Lasso, Minus, MousePointer2, Pen, Pencil, Redo2, Ruler, Square, StickyNote, Type, Undo2, Zap, BookOpen,
 } from 'lucide-react';
 import { HIGHLIGHTS, PALETTE, STICKY_COLORS, useBoard } from '../store/board';
 import type { Tool } from '../types';
@@ -8,6 +8,7 @@ import { IconButton, Menu, cx } from './ui';
 import { insertImageFiles, pickFiles } from '../lib/insert';
 import { importPdfFile } from '../lib/pdf';
 import { BackgroundPanel } from './BackgroundPanel';
+import { PEN_VARIANTS, PENCIL_VARIANTS } from '../lib/inks';
 import { useWorkspace } from '../store/workspace';
 
 type T = { id: Tool; icon: React.ReactNode; label: string; key: string };
@@ -174,6 +175,7 @@ function StylePanel() {
         ))}
       </div>
     );
+  if (tool === 'laser') return <LaserPanel className={panel} />;
   if (!key) return null;
   const s = styles[key];
   const colors = key === 'highlighter' ? HIGHLIGHTS : PALETTE;
@@ -209,6 +211,55 @@ function StylePanel() {
           </button>
         </>
       )}
+      {(key === 'pen' || key === 'pencil') && (
+        <>
+          <span className="mx-1 h-5 w-px bg-slate-200 dark:bg-white/10" />
+          <Menu
+            align="right"
+            trigger={(open) => (
+              <button data-testid="ink-type" onClick={open} title="Pen type" className="flex items-center gap-1 rounded-lg px-2 py-1 text-[12px] text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-white/10">
+                {(key === 'pen' ? PEN_VARIANTS : PENCIL_VARIANTS).find((v) => v.id === s.variant)?.label ?? 'Type'}
+                <ChevronDown size={12} />
+              </button>
+            )}
+          >
+            {(close) => (
+              <div className="w-60 p-1">
+                {(key === 'pen' ? PEN_VARIANTS : PENCIL_VARIANTS).map((v) => (
+                  <button
+                    key={v.id}
+                    data-testid={`ink-${v.id}`}
+                    onClick={() => (setStyle(key, { variant: v.id }), close())}
+                    className={cx('flex w-full flex-col rounded-lg px-2.5 py-1.5 text-left', s.variant === v.id ? 'bg-brand-50 dark:bg-brand-500/20' : 'hover:bg-slate-100 dark:hover:bg-white/10')}
+                  >
+                    <span className="text-[13px] text-slate-800 dark:text-slate-100">{v.label}</span>
+                    <span className="text-[11px] text-slate-500">{v.hint}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </Menu>
+        </>
+      )}
+      {(key === 'pen' || key === 'pencil' || key === 'highlighter') && (
+        <>
+          <span className="mx-1 h-5 w-px bg-slate-200 dark:bg-white/10" />
+          <label className="flex items-center gap-1.5 text-[11px] text-slate-500" title="Stabilizer: smooths hand wobble for steadier lines (0 = off)">
+            <Waves size={14} />
+            <input
+              type="range"
+              min={0}
+              max={10}
+              step={1}
+              value={s.stabilizer ?? 0}
+              onChange={(e) => setStyle(key, { stabilizer: +e.target.value })}
+              className="w-16 accent-brand-600"
+              data-testid="stabilizer"
+            />
+            <span className="w-3 tabular-nums">{s.stabilizer ?? 0}</span>
+          </label>
+        </>
+      )}
       {(tool === 'rect' || tool === 'ellipse' || tool === 'diamond') && (
         <>
           <span className="mx-1 h-5 w-px bg-slate-200 dark:bg-white/10" />
@@ -218,6 +269,39 @@ function StylePanel() {
           ))}
         </>
       )}
+    </div>
+  );
+}
+
+const LASER_DURATIONS: { ms: number; label: string }[] = [
+  { ms: 900, label: '1 s' },
+  { ms: 3000, label: '3 s' },
+  { ms: 10000, label: '10 s' },
+  { ms: 0, label: 'Until next stroke' },
+];
+const LASER_COLORS = ['#ef4444', '#22c55e', '#3b82f6', '#a855f7', '#f59e0b'];
+
+function LaserPanel({ className }: { className: string }) {
+  const laser = useBoard((s) => s.laser);
+  const setPrefs = useBoard((s) => s.setPrefs);
+  return (
+    <div className={className} data-testid="laser-panel">
+      {LASER_COLORS.map((c) => (
+        <Swatch key={c} color={c} active={laser.color === c} onClick={() => setPrefs('laser', { color: c })} />
+      ))}
+      <span className="mx-1 h-5 w-px bg-slate-200 dark:bg-white/10" />
+      <span className="text-[11px] text-slate-400">Trail</span>
+      {LASER_DURATIONS.map((d) => (
+        <button
+          key={d.ms}
+          data-testid={`laser-${d.ms}`}
+          onClick={() => setPrefs('laser', { duration: d.ms })}
+          title={d.ms ? `The trail fades after ${d.label}` : 'The trail stays until you draw the next laser stroke (Esc clears it)'}
+          className={cx('rounded-lg px-2 py-1 text-[12px]', laser.duration === d.ms ? 'bg-brand-100 text-brand-700 dark:bg-brand-500/25 dark:text-brand-100' : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-white/10')}
+        >
+          {d.label}
+        </button>
+      ))}
     </div>
   );
 }
