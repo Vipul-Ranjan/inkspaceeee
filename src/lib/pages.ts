@@ -328,18 +328,35 @@ export async function exportPagesPdf(to: 'download' | 'drive' = 'download') {
   try {
     const { PDFDocument, degrees } = await import('pdf-lib');
     const out = await PDFDocument.create();
-    const sources = new Map<string, Awaited<ReturnType<typeof PDFDocument.load>>>();
+    // null = pdf-lib can't use this PDF's pages (password-protected or unreadable): draw them as shown on screen
+    const sources = new Map<string, Awaited<ReturnType<typeof PDFDocument.load>> | null>();
+    let drawnAsImages = 0;
     for (let i = 0; i < pages.length; i++) {
       const p = pages[i];
       useToasts.getState().update(tid, `Building PDF – page ${i + 1}/${pages.length}`);
       const anns = overlapping(p, st.elements);
       if (p.type === 'pdfpage') {
         let src = sources.get(p.pdfAssetId);
-        if (!src) {
+        if (src === undefined) {
           const blob = await loadAssetBlob(p.pdfAssetId);
           if (!blob) throw new Error(`The original of “${p.title}” isn't on this device`);
-          src = await PDFDocument.load(await blob.arrayBuffer(), { ignoreEncryption: true });
+          try {
+            const doc = await PDFDocument.load(await blob.arrayBuffer(), { ignoreEncryption: true });
+            // pdf-lib cannot decrypt: copying pages of a protected PDF gives blank pages
+            src = doc.isEncrypted ? null : doc;
+          } catch {
+            src = null;
+          }
           sources.set(p.pdfAssetId, src);
+        }
+        if (!src) {
+          // the page exactly as Inkspace shows it (PDF.js decrypts it), with the ink on top
+          const r = pageRect(p);
+          const page = out.addPage([r.w * 0.75, r.h * 0.75]); // px → pt
+          const c = await renderElements([p, ...anns], { region: r, pixelRatio: 3, background: '#ffffff' });
+          if (c) page.drawImage(await out.embedJpg(await (await canvasToBlob(c, 'image/jpeg', 0.92)).arrayBuffer()), { x: 0, y: 0, width: r.w * 0.75, height: r.h * 0.75 });
+          drawnAsImages++;
+          continue;
         }
         const [copied] = await out.copyPages(src, [p.pageIndex]);
         const page = out.addPage(copied);
@@ -378,7 +395,8 @@ export async function exportPagesPdf(to: 'download' | 'drive' = 'download') {
       useToasts.getState().update(tid, `Saved a copy to Google Drive → “Inkspace Files”`, 'success', 5000);
     } else {
       download(blob, `${name}.pdf`);
-      useToasts.getState().update(tid, `PDF with ${pages.length} pages downloaded`, 'success');
+      const note = drawnAsImages ? ` (${drawnAsImages} page${drawnAsImages > 1 ? 's' : ''} from a protected PDF saved as images)` : '';
+      useToasts.getState().update(tid, `PDF with ${pages.length} pages downloaded${note}`, 'success', note ? 7000 : 3500);
     }
   } catch (e) {
     console.error(e);
