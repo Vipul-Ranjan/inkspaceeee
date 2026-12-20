@@ -110,7 +110,7 @@ function watchNodes(uid: string) {
   const f = fb()!;
   void (async () => {
     const since = (await getMeta<number>(sinceKey('nodes'))) ?? 0;
-    const q = query(collection(f.db, userPath(uid), 'nodes'), where('su', '>', Timestamp.fromMillis(since)), orderBy('su'));
+    const q = collection(f.db, userPath(uid), 'nodes');
     nodesUnsub = onSnapshot(
       q,
       { includeMetadataChanges: false },
@@ -235,7 +235,7 @@ export async function pushNow() {
     for (const it of items) {
       if (it.kind === 'node') {
         const node = await idb.get('nodes', it.id);
-        if (node) batch.set(doc(f.db, userPath(user.uid), 'nodes', node.id), clean({ ...stripNode(node), su: serverTimestamp() }));
+        if (node) batch.set(doc(f.db, userPath(user.uid), 'nodes', node.id), { ...clean(stripNode(node)), su: serverTimestamp() });
       } else if (it.kind === 'element') {
         const el = await idb.get('elements', [it.boardId, it.id]);
         if (el) batch.set(doc(f.db, userPath(user.uid), 'boards', el.boardId, 'elements', el.id), { ...clean(el), su: serverTimestamp() });
