@@ -202,7 +202,7 @@ export function PagesPane() {
                   </span>
                 )}
                 <Menu
-                  align="right"
+                  align="left"
                   trigger={(open) => (
                     <button data-testid="page-menu" title="Page actions" className="rounded p-0.5 text-slate-400 hover:bg-slate-200 hover:text-slate-700 dark:hover:bg-white/10" onClick={open}>
                       <MoreHorizontal size={15} />
