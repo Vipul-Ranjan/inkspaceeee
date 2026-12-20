@@ -1,3 +1,4 @@
+import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { VitePWA } from 'vite-plugin-pwa';
@@ -6,8 +7,20 @@ import { VitePWA } from 'vite-plugin-pwa';
 // Locally it is "/".
 const base = process.env.BASE_PATH || '/';
 
+// TEST-ONLY: `INK_FAKE_FIREBASE=1` swaps the Firebase SDK for in-repo stand-ins (tests/fake-firebase)
+// so two-device sync can be tested without Google. Normal builds are unaffected.
+const fake = process.env.INK_FAKE_FIREBASE === '1';
+const fakeAlias = fake
+  ? [
+      { find: /^firebase\/app$/, replacement: fileURLToPath(new URL('./tests/fake-firebase/app.ts', import.meta.url)) },
+      { find: /^firebase\/auth$/, replacement: fileURLToPath(new URL('./tests/fake-firebase/auth.ts', import.meta.url)) },
+      { find: /^firebase\/firestore$/, replacement: fileURLToPath(new URL('./tests/fake-firebase/firestore.ts', import.meta.url)) },
+    ]
+  : [];
+
 export default defineConfig({
   base,
+  resolve: { alias: fakeAlias },
   plugins: [
     react(),
     VitePWA({

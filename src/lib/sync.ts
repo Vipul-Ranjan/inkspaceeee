@@ -6,7 +6,7 @@ import {
 import { fb, firebaseConfigured, getDriveToken, OWNER_EMAIL } from './firebase';
 import { db, getAsset, getMeta, getOutbox, outboxCount, putAsset, putElements, removeOutbox, setMeta, type OutboxItem } from './db';
 import { onLocalChange } from './syncBus';
-import { setRemoteAssetFetcher } from './assets';
+import { setRemoteAssetFetcher, setRemoteShaLookup, sha256 } from './assets';
 import { DriveAuthError, downloadFromDrive, uploadToDrive } from './drive';
 import { useBoard } from '../store/board';
 import { useWorkspace } from '../store/workspace';
@@ -61,6 +61,7 @@ export function startSync() {
   const f = fb();
   if (!f) return;
   setRemoteAssetFetcher(fetchRemoteAsset);
+  setRemoteShaLookup(remoteAssetBySha);
 
   onAuthStateChanged(f.auth, async (user) => {
     if (user && OWNER_EMAIL && user.email?.toLowerCase() !== OWNER_EMAIL) user = null;
@@ -199,20 +200,26 @@ export async function pushNow() {
     let needsDrive = false;
 
     // assets first (Drive), so element docs never point at missing files for long
-    for (const it of items.filter((i) => i.kind === 'asset')) {
+    const assetItems = items.filter((i) => i.kind === 'asset');
+    // Page images made by older versions of the PDF importer are previews, not user files:
+    // they're never uploaded (pages render from the original PDF instead). Existing ones are left alone.
+    const previewIds = assetItems.length ? await legacyPreviewAssetIds() : new Set<string>();
+    for (const it of assetItems) {
       const a = await getAsset(it.id);
-      if (!a) {
+      if (!a || previewIds.has(it.id)) {
         done.push(it);
         continue;
       }
       try {
         let fileId = a.driveFileId;
         if (!fileId) {
-          fileId = await uploadToDrive(user.uid, a.blob, a.name || a.id, a.id);
-          await putAsset({ ...a, driveFileId: fileId }, false);
+          const sha = a.sha256 ?? (await sha256(a.blob));
+          fileId = await uploadToDrive(user.uid, a.blob, a.name || a.id, a.id, sha);
+          await putAsset({ ...a, sha256: sha, driveFileId: fileId }, false);
+          a.sha256 = sha;
         }
         const b = writeBatch(f.db);
-        b.set(doc(f.db, userPath(user.uid), 'assets', a.id), { driveFileId: fileId, mime: a.mime, name: a.name ?? null, size: a.size, createdAt: a.createdAt, su: serverTimestamp() });
+        b.set(doc(f.db, userPath(user.uid), 'assets', a.id), { driveFileId: fileId, mime: a.mime, name: a.name ?? null, size: a.size, createdAt: a.createdAt, sha256: a.sha256 ?? null, su: serverTimestamp() });
         await b.commit();
         done.push(it);
       } catch (e) {
@@ -325,4 +332,27 @@ async function reconcileSeed(uid: string) {
   } catch (e) {
     console.warn('Seed reconcile skipped', e);
   }
+}
+
+/** Ids of image files that older Inkspace versions generated as PDF page previews (referenced by pdfpage.assetId). */
+async function legacyPreviewAssetIds() {
+  const ids = new Set<string>();
+  const idb = await db();
+  let cur = await idb.transaction('elements').store.openCursor();
+  while (cur) {
+    const e = cur.value;
+    if (e.type === 'pdfpage' && e.assetId) ids.add(e.assetId);
+    cur = await cur.continue();
+  }
+  return ids;
+}
+
+/** A file with this content fingerprint that some device already uploaded (for de-duplicating imports). */
+async function remoteAssetBySha(sha: string) {
+  const { user } = useSync.getState();
+  const f = fb();
+  if (!user || !f || !navigator.onLine) return undefined;
+  const snap = await getDocs(query(collection(f.db, userPath(user.uid), 'assets'), where('sha256', '==', sha), limit(1)));
+  const d = snap.docs[0];
+  return d ? { id: d.id, driveFileId: d.data().driveFileId as string } : undefined;
 }

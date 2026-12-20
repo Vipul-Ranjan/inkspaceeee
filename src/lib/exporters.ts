@@ -6,6 +6,7 @@ import { canvasToBlob, renderElements } from './render2d';
 import { download } from './pdf';
 import { useToasts } from './toast';
 import { notifyLocalChange } from './syncBus';
+import { boardBg } from './patterns';
 
 const boardName = () => {
   const ws = useWorkspace.getState();
@@ -15,7 +16,7 @@ const boardName = () => {
 export async function exportBoardPng(onlySelected = false) {
   const st = useBoard.getState();
   const els = Object.values(st.elements).filter((e) => !onlySelected || st.selected.includes(e.id));
-  const c = await renderElements(els, { background: '#ffffff', pixelRatio: 2, pattern: onlySelected ? undefined : st.background });
+  const c = await renderElements(els, { background: '#ffffff', pixelRatio: 2, canvasBg: onlySelected ? undefined : st.bg });
   if (!c) return useToasts.getState().push('Nothing to export yet', 'info');
   download(await canvasToBlob(c), `${boardName()}.png`);
 }
@@ -25,7 +26,7 @@ export async function exportBoardPdf() {
   const els = Object.values(st.elements);
   const tid = useToasts.getState().push('Creating PDF…', 'progress');
   try {
-    const c = await renderElements(els, { background: '#ffffff', pixelRatio: 2, pattern: st.background });
+    const c = await renderElements(els, { background: '#ffffff', pixelRatio: 2, canvasBg: st.bg });
     if (!c) return useToasts.getState().update(tid, 'Nothing to export yet', 'info');
     const { PDFDocument } = await import('pdf-lib');
     const pdf = await PDFDocument.create();
@@ -144,7 +145,7 @@ export async function restoreBackup(file: File) {
     const map = { ...ws.nodes };
     for (const n of nodes) map[n.id] = n;
     useWorkspace.setState({ nodes: map });
-    if (ws.currentBoardId) await useBoard.getState().load(ws.currentBoardId, map[ws.currentBoardId]?.background);
+    if (ws.currentBoardId) await useBoard.getState().load(ws.currentBoardId, boardBg(map[ws.currentBoardId]));
     useToasts.getState().update(tid, `Restored ${nodes.length} items from ${new Date(data.createdAt).toLocaleString()}`, 'success', 5000);
   } catch (e) {
     useToasts.getState().update(tid, 'Restore failed: ' + (e as Error).message, 'error', 6000);

@@ -8,7 +8,8 @@ export interface WorkspaceNode {
   parentId: string | null; // null = top level of "My Workspace"
   order: number;
   favorite?: boolean;
-  background?: BackgroundKind;
+  background?: BackgroundKind; // legacy/simple style (kept for existing boards)
+  bg?: BgSettings; // full background settings, set once the user customises
   createdAt: number;
   updatedAt: number;
   lastOpenedAt?: number;
@@ -26,7 +27,8 @@ export type ElementType =
   | 'text'
   | 'sticky'
   | 'image'
-  | 'pdfpage';
+  | 'pdfpage'
+  | 'page';
 
 export type StrokeKind = 'pen' | 'pencil' | 'highlighter';
 
@@ -43,6 +45,14 @@ export interface BaseElement {
   locked?: boolean;
   updatedAt: number;
   deleted?: boolean; // tombstone
+  /**
+   * Page anchoring (stored form only). An annotation on a page stores the stable id of that page,
+   * the PDF it belongs to (docId = original PDF's asset id) and – with rel = 1 – x/y relative to the
+   * page's top-left corner, so reordering pages only rewrites the small page records.
+   */
+  pageId?: string;
+  docId?: string;
+  rel?: 1;
 }
 
 export interface StrokeElement extends BaseElement {
@@ -103,13 +113,29 @@ export interface ImageElement extends BaseElement {
 
 export interface PdfPageElement extends BaseElement {
   type: 'pdfpage';
-  assetId: string; // rendered page bitmap
+  /** Pre-rendered bitmap (older imports). New imports leave this '' and render lazily from the original PDF. */
+  assetId: string;
+  /** Set when an old JPG-preview page was switched to on-device rendering (kept so it can be switched back). */
+  legacyAssetId?: string;
+  label?: string;
+  /** "Deleted" from the arrangement. The original PDF and this page's ink are kept, so it can be restored. */
+  hidden?: boolean;
   pdfAssetId: string; // original pdf file
   pageIndex: number;
   pageCount: number;
   width: number;
   height: number;
   title: string;
+}
+
+/** A blank notebook page (A4 by default) you can write on, reorder, delete and export. */
+export interface PageElement extends BaseElement {
+  type: 'page';
+  width: number;
+  height: number;
+  bg: BgSettings;
+  label?: string;
+  hidden?: boolean;
 }
 
 export type CanvasElement =
@@ -119,7 +145,8 @@ export type CanvasElement =
   | TextElement
   | StickyElement
   | ImageElement
-  | PdfPageElement;
+  | PdfPageElement
+  | PageElement;
 
 // ---------- Assets (binary blobs: images, PDFs, rendered pages) ----------
 export interface AssetRecord {
@@ -130,6 +157,7 @@ export interface AssetRecord {
   size: number;
   createdAt: number;
   driveFileId?: string; // set once uploaded to Google Drive
+  sha256?: string; // content fingerprint, used to avoid uploading the same file twice
 }
 
 // ---------- Tools ----------
@@ -147,10 +175,24 @@ export type Tool =
   | 'diamond'
   | 'text'
   | 'sticky'
-  | 'laser';
+  | 'laser'
+  | 'lasso';
 
 export type EraserMode = 'stroke' | 'point';
-export type BackgroundKind = 'dots' | 'grid' | 'lines' | 'plain';
+export type BackgroundKind = 'plain' | 'lines' | 'narrow' | 'wide' | 'graph' | 'graphLarge' | 'grid' | 'dots' | 'cornell' | 'isometric';
+
+/** Background of the board canvas or of one page. Every field but kind is optional (defaults per kind). */
+export interface BgSettings {
+  kind: BackgroundKind;
+  paper?: string; // hex colour
+  line?: string; // hex colour of lines/dots
+  spacing?: number; // base step in world units
+  thickness?: number; // line thickness in px
+  show?: boolean; // false = paper only, pattern hidden
+}
+export type CursorStyle = 'crosshair' | 'dot' | 'circle' | 'arrow' | 'none';
+export type StylusAction = 'none' | 'eraser' | 'lasso' | 'pan' | 'highlighter' | 'undo' | 'redo' | 'toggle-eraser' | 'prev-tool';
+export type FingerMode = 'draw' | 'navigate' | 'ignore';
 
 export interface Camera {
   x: number; // screen offset of world origin

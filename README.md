@@ -10,16 +10,18 @@ It runs entirely in your browser, saves to the device first and syncs through yo
 
 | Area | Features |
 |---|---|
-| **Drawing** | Pen, pencil, highlighter with **Straight mode** (on by default: ruler-straight lines that snap flat and onto the ruled line; toggle to Freehand, or hold Shift in Freehand), two eraser modes (whole stroke / partial), line, arrow, rectangle, ellipse, diamond, text, sticky notes, images, laser pointer, colour palette with custom picker, sizes, shape fill |
-| **Stylus** | Real pressure (Pointer Events), coalesced events for smooth ink, pen / mouse / touch told apart, **pen-only mode for palm rejection** (fingers pan and zoom, only the pen draws), the eraser end of the pen erases, a stylus test panel, and no Windows press-and-hold right-click |
-| **Canvas** | Infinite canvas, zoom (Ctrl+wheel, pinch, buttons), pan (wheel, Space-drag, middle mouse, hand tool, two fingers), zoom to fit, viewport culling for large boards, **notebook ruling** (blue lines + red margin, the default for new boards, included in PNG/PDF exports) plus dots / grid / plain backgrounds, light & dark mode |
+| **Drawing** | Pen, pencil, highlighter with **Straight mode** (on by default: ruler-straight lines that snap flat and onto the ruled line; toggle to Freehand, or hold Shift in Freehand), two eraser modes (whole stroke / partial), **lasso select**, shapes (rectangle, ellipse, diamond, line, arrow – grouped in one toolbar button), text, sticky notes, images, laser pointer, colour palette with custom picker, sizes, shape fill |
+| **Pen & stylus** | Real pressure with adjustable **sensitivity** and **pressure curve** (soft / linear / firm), smooth coalesced ink, pen / mouse / touch told apart, **finger mode** (draw / navigate / ignore), **palm rejection** (ignores touches while the pen is near and large contact patches), configurable **stylus shortcuts**: side button, eraser end / 2nd button, long-press (default: lasso) and double-tap (default: pen ⇄ eraser), plus a detector that shows what your pen actually reports. Express-key friendly shortcuts (P, E, M, S, Q, 1–9, `,` `.`, PgUp/PgDn) |
+| **Canvas & backgrounds** | Infinite canvas, zoom (Ctrl+wheel, pinch, buttons), pan (wheel, Space-drag, middle mouse, hand tool, two fingers), zoom to fit, viewport culling. **12 backgrounds**: blank white, ruled, narrow ruled, wide ruled, graph (small / large), square grid, dotted, Cornell, isometric, dark paper, cream paper – with custom **paper colour, line colour, spacing, line thickness** and pattern on/off, per board and **per page**. Backgrounds are drawn by CSS / a separate page layer, never into your ink. Light & dark mode |
 | **Editing** | Select, marquee select, Shift-click, move, resize, rotate (snaps to 45°), arrow-key nudge, duplicate, copy/cut/paste (works across boards; also pastes images, PDFs and plain text), bring to front / send to back, lock, recolour, delete, 300-step undo/redo |
+| **Cursor** | Arrow, crosshair (+), small dot, circle (fixed size or the real brush size) or invisible; size, colour, a separate style while a stylus hovers, live preview |
 | **Organisation** | Notebooks → sections → boards (any depth), create / rename (double-click) / move (dialog or drag-and-drop) / duplicate / delete, favourites, recent boards, search across names *and* typed text on every board, breadcrumbs |
-| **PDF** | Import (drag-drop, paste or button), pages laid out vertically and locked so you can write on them, page navigator, **export the annotated PDF** (original text stays selectable; your ink is laid on top) |
+| **Pages** | Collapsible **page pane** left of the canvas: thumbnails, numbers, current-page highlight, first / previous / next / last, add blank or styled pages before/after, duplicate, rename, **drag-and-drop reorder**, delete with confirmation (and undo). Each page has its own ink and background; ink moves with its page when reordered |
+| **PDF** | Import (drag-drop, paste or button) – pages appear in the page pane; add blank pages between PDF pages, delete, duplicate and reorder pages. **The original PDF file is never modified**: deleted pages can be restored and the original downloaded byte-for-byte. Pages render lazily (a 60-page PDF imports in well under a second) and only the original file syncs. **Export pages as PDF** follows your page order, keeps PDF text selectable and lays your ink on top |
 | **Saving** | Local-first in IndexedDB within 250 ms, flushed again on tab hide/close, a "Saved" indicator, automatic version snapshots every 5 min (last 25 kept, restoring can be undone) |
 | **Sync** | Google sign-in. Firestore stores vector strokes (one small document per object, never screenshots). Your own Google Drive stores PDFs and images. Upload is delayed by 2.5 s and retried; changes made offline wait in a queue; conflicts are resolved per object, newest wins |
 | **Offline / PWA** | Installable desktop app, opens and works with no internet, prompts you when an update is ready |
-| **Export / backup** | Board as PNG or PDF, selection as PNG, annotated PDF, one notebook as JSON, full workspace backup (includes PDFs and images), restore a backup |
+| **Export / backup** | Board as PNG or PDF (with its background), selection as PNG, all pages as one PDF, one notebook as JSON, full workspace backup (includes PDFs and images), restore a backup |
 
 Keyboard shortcuts: press **?** in the app.
 
@@ -36,7 +38,9 @@ With no Firebase config the app runs in **Local only** mode. Everything works an
 
 ```bash
 npm run build && npm run preview     # production build + PWA at http://localhost:4173
-npm run test:e2e                     # 35 end-to-end checks in headless Chrome (run while preview is up)
+npm run test:e2e                     # 92 checks in headless Chrome (run while preview is up)
+npm run test:sync -- <old-fake-dist>  # two-device sync/Drive tests (builds dist-fake first)
+node tests/upgrade.cjs <old-dist> dist   # upgrade safety: data made with an older build must survive
 ```
 
 ---
@@ -126,17 +130,74 @@ pen stroke ──► memory ──(≤250 ms, and on tab hide/close)──► In
   after they're drawn, so writing on two devices at once simply merges. Deletions are synced as "tombstones".
 - The browser is asked for persistent storage, so Chrome or Edge won't evict your notes when the disk is low.
 
+## Where your data lives (storage-efficient)
+
+| What | Where | Notes |
+|---|---|---|
+| Original PDFs, images you insert | **Google Drive** → `Inkspace Files` | Uploaded **once**. A SHA-256 fingerprint is stored with the file (Firestore + Drive app property), so re-importing the same PDF on any device reuses it instead of uploading again. |
+| PDF page previews & thumbnails | **This device only** (IndexedDB + memory) | Rendered from the original with PDF.js when a page scrolls into view; neighbours pre-rendered when idle; never uploaded; oldest dropped automatically (≈150 pages / 3000 thumbnails kept). |
+| Handwriting, text, shapes | **Firestore** (one small record each) | Each stores its `boardId`, the stable `pageId` of its page and the PDF's `docId`, with its position **relative to the page**. |
+| Page order, hidden pages, backgrounds | **Firestore** (one tiny record per page) | Reordering 100 pages writes ≤100 small page records – annotations aren't rewritten. Deleting a PDF page just hides it; the original file is never touched. |
+| Exported PDFs | **Downloaded** | Built locally. Uploaded to Drive **only** when you press the ☁ button next to *Export PDF*. |
+
+PDFs imported with **older versions** stored one JPG per page in Drive. Those keep working and are never deleted
+automatically. Any of them still waiting to upload are no longer uploaded (pages render from the original PDF instead).
+**Settings → Storage** can switch old documents to on-device rendering (reversible), after which you can delete the
+old `…-pN.jpg` files from the Drive folder yourself if you like.
+
+## How pages are stored (and why nothing breaks)
+
+- A page is just another board element with a stable id: `page` (blank page with its own `bg` settings and optional `label`)
+  or `pdfpage` (a *reference* to page N of the original PDF). Ink belongs to the page its centre lies on.
+- Page order is the order of the page column. Every page operation lays the column out again and moves each page's ink
+  with it, as **one undoable change**. Because pages and ink are ordinary elements, they sync through the existing
+  element sync – no second sync mechanism, and the Firestore rules are unchanged.
+- Board backgrounds live on the board record (`bg`, plus the older `background` field which is still read), so a change
+  on the laptop shows up on the tablet. Cursor, stylus and pen preferences are **per device** on purpose.
+- Older data needs no migration: boards without `bg` keep their old style, older PDF pages with pre-rendered images keep
+  using them, older annotations (canvas coordinates, no `pageId`) are read as before and become page-anchored only when
+  they're next edited or their page is moved. Nothing is ever cleared or re-seeded, and the local database version is
+  unchanged (an older build can still open it).
+- **Rollback:** *Settings → Storage → Prepare data for an older version* converts page-anchored ink back to plain canvas
+  coordinates (and syncs that), so a previous Inkspace build shows everything in the right place. Tested.
+
 ## Tested here vs. not tested
 
-Tested automatically in headless Chrome (`tests/e2e.cjs`, all 38 passing): every drawing tool, simulated stylus pressure (0.10–1.00),
-touch palm rejection, both erasers, undo/redo, select/move/duplicate/delete/marquee, zoom/pan, the Saved indicator, recovery after a
-refresh, a stroke surviving the tab being killed 350 ms after drawing, notebooks (create, rename, duplicate, search), PDF import, annotated-PDF
-export (checked visually), PNG/PDF export, backup + restore into a fresh browser, service worker, and opening + drawing while offline.
+Automated in headless **Chrome** – all passing, twice in a row:
 
-**Not tested: Google sign-in, Firestore sync and Drive upload.** They need your own Firebase project and a real Google login,
-which can't be done from the build environment. The code is complete, but treat sync as unverified until you've tried it:
-sign in on two devices, draw on one and check that it appears on the other. Keep downloading backups until you're satisfied.
-A real stylus also needs a hands-on check: open **⋮ → Pen & settings → Stylus test**.
+- `tests/e2e.cjs` (39): every drawing tool, simulated stylus pressure, palm rejection, erasers, undo/redo, selection,
+  zoom/pan, autosave, recovery after refresh and after killing the tab, notebooks, search, PDF import/export, PNG/PDF export,
+  backup → restore on a fresh profile, top-bar dialogs clickable, offline use.
+- `tests/features.cjs` (53): add / navigate / reorder (menu **and** drag-and-drop) / duplicate / rename / delete-with-confirm /
+  undo pages, both pages and drawings surviving a refresh, ink following its page, per-page backgrounds, thumbnails;
+  PDF: navigate, add a blank page after a PDF page, delete a PDF page, reorder, export (checked with `pdfinfo`/`pdftotext`:
+  right page count and order), restore deleted pages, original PDF byte-identical, 60-page PDF lazy loading;
+  all 12 backgrounds, custom spacing/colour/on-off, persistence, other boards untouched, dark theme; all 5 cursor styles and
+  the separate stylus cursor; side button erasing / undo, long-press lasso, double-tap pen ⇄ eraser, pressure curve,
+  finger modes, palm rejection, lasso tool, express-key shortcuts; and the **two-device merge path** (two separate browser
+  profiles exchanging records through the same `applyRemote` functions the Firestore listeners call: pages, order, ink,
+  background, no duplicates, older data never overwriting newer).
+- `tests/upgrade.cjs` (12): data created with the previous version (your uploaded build) opened with the new build on the
+  same browser profile – every notebook, element and file byte-identical, old PDF pages and backgrounds unchanged – and
+  the rollback path back to the previous build.
+- `tests/sync.cjs` (26): **two-device sync and Drive storage** with the app's real `sync.ts`/`drive.ts` and only the
+  Firebase SDK swapped for in-repo stand-ins (`tests/fake-firebase`, used only by `INK_FAKE_FIREBASE=1` test builds) and
+  Google Drive's REST API answered by the test. Laptop, tablet and an old-version device are separate browser profiles.
+  Covers all 9 acceptance tests: 100-page import → exactly one Drive upload; tablet renders pages itself; page-5 ink
+  appears on page 5; delete page 3 on tablet → gone on laptop, PDF untouched; reorder → ink stays on its page on both
+  devices and only page records are written; offline ink queued and synced without duplicates (even while the other
+  device reordered); old PDFs still open (and can be switched to on-device rendering and back); export has the right
+  pages/order/ink and uploads nothing unless asked; Drive has originals only. Plus de-duplicated re-imports and old queued
+  JPG previews being skipped.
+
+**Not tested here, please check yourself:**
+- **Real Google sign-in, Firestore and Drive** – the sandbox can't reach Google (the Firestore emulator download was
+  blocked too). The sync code itself was exercised end-to-end against stand-ins that behave like Firestore/Drive for the
+  calls Inkspace makes; real-service details (Firestore's own offline cache, Drive quotas, OAuth consent) can't be.
+  Please repeat the 9 acceptance tests once on your laptop and tablet.
+- **Microsoft Edge** – not available on the Linux test machine. Edge uses the same Chromium engine as the tested Chrome.
+- **A real stylus / Android tablet** – pens were simulated (pressure, side button, hover). Use **⋮ → Pen, stylus & cursor**:
+  the *Stylus shortcuts* tab shows which buttons your pen really reports.
 
 ## Known limitations
 
@@ -145,7 +206,15 @@ A real stylus also needs a hands-on check: open **⋮ → Pen & settings → Sty
 - **Maths** is handwritten or typed. There's no LaTeX equation renderer yet (KaTeX could be added for free later).
 - **Version history** is per device. Backups (JSON) move between devices.
 - **Real-time collaboration / sharing** isn't included. The app is private by design.
-- **Very large PDFs** (200+ pages) take a while to import and use local space (~150–300 KB per page).
+- **Browser limits on pens:** web pages only receive pressure, tilt, hover, side button(s) and the eraser end. Apple Pencil
+  squeeze/double-tap and the Surface Pen top-button click go to the operating system, so Inkspace offers its own long-press
+  and double-tap gestures instead. Double-tap fires only for two quick taps on the *same spot*; turn it off if you write
+  dots that way.
+- **Drag-and-drop page reordering** uses HTML drag-and-drop, which some Android browsers don't support with touch – use the
+  page menu's *Move up / Move down* there.
+- **Simultaneous page reordering on two devices** at the same moment resolves per page (newest wins), which can leave two
+  pages overlapping; any page operation (e.g. Move up then Move down) lays the column out again.
+- Rendered PDF page images are cached per device (~150–300 KB per viewed page); only the original PDF is uploaded to Drive.
 - Pressure depends on the browser and driver. On Windows with Wacom, XP-Pen or Huion, enable **Windows Ink** in the tablet driver and use Chrome or Edge.
 - Firefox works, but pen pressure support there is weaker than in Chromium browsers.
 
@@ -156,7 +225,7 @@ src/
   types.ts                 data model (nodes, elements, assets)
   store/board.ts           canvas state, undo/redo, local autosave
   store/workspace.ts       notebooks / sections / boards tree
-  canvas/BoardCanvas.tsx   pointer + stylus input, zoom/pan, selection, erasers
+  canvas/BoardCanvas.tsx   pointer + stylus input, gestures, lasso, cursors, zoom/pan, selection, erasers
   canvas/ElementNode.tsx   Konva rendering of each object
   canvas/TextEditor.tsx    text / sticky / label editing overlay
   components/              Sidebar, Toolbar, TopBar, SelectionBar, overlays, UI kit
@@ -164,7 +233,13 @@ src/
   lib/sync.ts              Firestore sync engine (outbox push, incremental pull)
   lib/drive.ts             Google Drive REST client (drive.file scope)
   lib/firebase.ts          Firebase init + Google sign-in
-  lib/pdf.ts               PDF import (pdf.js) + annotated export (pdf-lib)
+  lib/pdf.ts               PDF import (lazy, references the original file)
+  lib/pdfRender.ts         lazy PDF page rendering + caches
+  lib/pages.ts             page model: order, add/delete/duplicate/reorder, restore, thumbnails, export
+  lib/patterns.ts          backgrounds (CSS for the canvas, Canvas 2D for pages and exports)
+  lib/stylus.ts            pen capability detection, pressure curve, stylus actions
+  components/PagesPane.tsx page navigation pane
+  components/BackgroundPanel.tsx, PenSettings.tsx
   lib/render2d.ts          viewport-independent renderer for exports
   lib/exporters.ts         PNG / PDF / JSON backup / restore / snapshots
 firestore.rules            owner-only security rules

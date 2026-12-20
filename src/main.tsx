@@ -3,7 +3,7 @@ import ReactDOM from 'react-dom/client';
 import App from './App';
 import './index.css';
 import { useWorkspace } from './store/workspace';
-import { startSync } from './lib/sync';
+import { startSync, useSync } from './lib/sync';
 import { installClipboard } from './lib/clipboard';
 import { toast } from './lib/toast';
 
@@ -14,7 +14,7 @@ window.addEventListener('unhandledrejection', (e) => {
 
 installClipboard();
 // handy for debugging from DevTools: __inkspace.board.getState()
-(window as unknown as Record<string, unknown>).__inkspace = { board: (await import('./store/board')).useBoard, workspace: useWorkspace };
+(window as unknown as Record<string, unknown>).__inkspace = { board: (await import('./store/board')).useBoard, workspace: useWorkspace, sync: useSync };
 useWorkspace
   .getState()
   .init()

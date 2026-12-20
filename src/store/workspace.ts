@@ -1,5 +1,6 @@
 import { create } from 'zustand';
-import type { BackgroundKind, CanvasElement, NodeKind, WorkspaceNode } from '../types';
+import type { BackgroundKind, BgSettings, CanvasElement, NodeKind, WorkspaceNode } from '../types';
+import { boardBg } from '../lib/patterns';
 import { getAllNodes, getBoardElements, getMeta, putElements, putNodes, setMeta } from '../lib/db';
 import { uid } from '../lib/geometry';
 import { notifyLocalChange } from '../lib/syncBus';
@@ -25,7 +26,8 @@ interface WorkspaceState {
   setSidebar: (open: boolean) => void;
   setTheme: (t: 'light' | 'dark') => void;
   applyRemote: (nodes: WorkspaceNode[]) => void;
-  setBackground: (b: BackgroundKind) => void;
+  /** Change the open board's canvas background (stored on the board record, so it syncs). */
+  setBoardBg: (bg: BgSettings, makeDefault?: boolean) => void;
 }
 
 const now = () => Date.now();
@@ -69,6 +71,7 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
       createdAt: now(),
       updatedAt: now(),
       background: kind === 'board' ? defaultBackground() : undefined,
+      bg: kind === 'board' ? defaultBg() : undefined,
     };
     await save([node]);
     set({ nodes: { ...get().nodes, [node.id]: node } });
@@ -151,7 +154,7 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
       p = get().nodes[p]?.parentId ?? null;
     }
     set({ expanded: persistExpanded(exp) });
-    await useBoard.getState().load(id, n.background);
+    await useBoard.getState().load(id, boardBg(n));
     const updated = { ...n, lastOpenedAt: now() };
     set({ nodes: { ...get().nodes, [id]: updated } });
     await putNodes([updated], false); // lastOpenedAt is per-device; don't sync it
@@ -180,19 +183,37 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
     if (accepted.length) {
       set({ nodes });
       putNodes(accepted, false);
+      // a background changed on another device → show it on the open board immediately
+      const cur = get().currentBoardId;
+      const mine = cur ? accepted.find((n) => n.id === cur) : undefined;
+      if (mine) {
+        const { bg, custom } = boardBg(mine);
+        useBoard.setState({ bg, bgCustom: custom });
+      }
     }
   },
-  setBackground(b) {
-    localStorage.setItem('ink.defaultBg', b);
-    useBoard.getState().set({ background: b });
+  setBoardBg(bg, makeDefault) {
+    useBoard.setState({ bg, bgCustom: true });
+    if (makeDefault) localStorage.setItem('ink.defaultBgSettings', JSON.stringify(bg));
     const id = get().currentBoardId;
-    if (id) get().update(id, { background: b });
+    if (id) get().update(id, { bg, background: bg.kind });
   },
 }));
 
 async function save(nodes: WorkspaceNode[]) {
   await putNodes(nodes);
   notifyLocalChange();
+}
+
+/** Background for new boards: the last one saved as default, else the simple ruled default. */
+export function defaultBg(): BgSettings | undefined {
+  try {
+    const v = JSON.parse(localStorage.getItem('ink.defaultBgSettings') || 'null');
+    if (v && typeof v.kind === 'string') return v;
+  } catch {
+    /* ignore */
+  }
+  return undefined;
 }
 
 export function defaultBackground(): BackgroundKind {

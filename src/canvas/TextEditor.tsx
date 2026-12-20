@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { useBoard } from '../store/board';
 import { useWorkspace } from '../store/workspace';
 import type { CanvasElement } from '../types';
@@ -21,15 +21,30 @@ export function TextEditor() {
   const ref = useRef<HTMLTextAreaElement>(null);
   const [value, setValue] = useState('');
   const doneRef = useRef(false);
+  const armed = useRef(false);
 
-  useEffect(() => {
+  // Focus synchronously when the editor appears, so the very first keystrokes are never lost or selected over.
+  useLayoutEffect(() => {
     if (!el) return;
     doneRef.current = false;
-    setValue('text' in el ? (el.text ?? '') : '');
-    requestAnimationFrame(() => {
-      ref.current?.focus();
-      ref.current?.select();
+    const initial = 'text' in el ? (el.text ?? '') : '';
+    setValue(initial);
+    const t = ref.current;
+    armed.current = false;
+    if (t) {
+      t.value = initial;
+      t.focus();
+      t.select();
+    }
+    // The click that opened the editor can still move focus away during this frame: ignore that blur,
+    // re-focus, and only select the text if nothing has been typed yet.
+    const raf = requestAnimationFrame(() => {
+      const t2 = ref.current;
+      if (t2 && document.activeElement !== t2) t2.focus();
+      if (t2 && t2.value === initial) t2.select();
+      armed.current = true;
     });
+    return () => cancelAnimationFrame(raf);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editingId]);
 
@@ -102,7 +117,7 @@ export function TextEditor() {
       value={value}
       placeholder={el.type === 'text' ? 'Type…' : el.type === 'sticky' ? 'Write a note…' : ''}
       onChange={(e) => setValue(e.target.value)}
-      onBlur={finish}
+      onBlur={() => (armed.current ? finish() : requestAnimationFrame(() => ref.current?.focus()))}
       onPointerDown={(e) => e.stopPropagation()}
       onKeyDown={(e) => {
         e.stopPropagation();

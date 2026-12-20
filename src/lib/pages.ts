@@ -1,0 +1,389 @@
+import { useBoard } from '../store/board';
+import { useWorkspace } from '../store/workspace';
+import type { BgSettings, CanvasElement, PageElement, PdfPageElement } from '../types';
+import { elementBounds, intersects, uid } from './geometry';
+import { canvasToBlob, renderElements } from './render2d';
+import { loadAssetBlob, loadImage } from './assets';
+import { useToasts } from './toast';
+import { download } from './pdf';
+import { viewportCenter } from './insert';
+import { pdfPageImage, pdfThumbnail, pdfDoc } from './pdfRender';
+import { anchoringEnabled } from './anchors';
+import { hiddenPages } from '../store/board';
+
+/**
+ * Pages
+ * -----
+ * A page is an element on the board: either a PDF page (`pdfpage`, which only *references* a page of the
+ * untouched original PDF) or a blank notebook page (`page`, with its own background). Each has a stable id.
+ * Page order is the vertical order of the notebook column; every page operation lays the column out again
+ * and moves each page's own ink/text/images (anything whose centre lies on the page) along with it, as one
+ * undoable change. Because pages and ink are ordinary elements they sync through the existing element sync.
+ */
+export type AnyPage = PdfPageElement | PageElement;
+export const isPage = (e: CanvasElement): e is AnyPage => e.type === 'pdfpage' || e.type === 'page';
+
+export const A4 = { w: 794, h: 1123 }; // A4 portrait at 96 dpi
+export const PAGE_GAP = 48;
+
+const W = (p: AnyPage) => p.width * p.scaleX;
+const H = (p: AnyPage) => p.height * p.scaleY;
+const pageRect = (p: AnyPage) => ({ x: p.x, y: p.y, w: W(p), h: H(p) });
+
+/** Pages in notebook order (top → bottom; side-by-side columns left → right). */
+export function orderedPages(elements: Record<string, CanvasElement>): AnyPage[] {
+  return Object.values(elements)
+    .filter(isPage)
+    .sort((a, b) => {
+      const overlapX = a.x < b.x + W(b) && b.x < a.x + W(a);
+      return overlapX ? a.y - b.y || a.x - b.x : a.x - b.x;
+    });
+}
+
+/** Ink, text, images… that belong to a page: their centre lies on it. */
+export function contentsOf(p: AnyPage, elements: Record<string, CanvasElement>) {
+  const r = pageRect(p);
+  return Object.values(elements).filter((e) => {
+    if (isPage(e)) return false;
+    if (e.pageId) return e.pageId === p.id; // anchored: stable page id
+    const b = elementBounds(e); // older (unanchored) ink: by position
+    const cx = b.x + b.w / 2, cy = b.y + b.h / 2;
+    return cx >= r.x && cx <= r.x + r.w && cy >= r.y && cy <= r.y + r.h;
+  });
+}
+/** Everything overlapping the page – for rendering and export, so strokes crossing the edge show. */
+export function overlapping(p: AnyPage, elements: Record<string, CanvasElement>) {
+  const r = pageRect(p);
+  return Object.values(elements).filter((e) => !isPage(e) && intersects(elementBounds(e), r));
+}
+
+/**
+ * Lay pages out as one centred column in the given order, starting where the first page currently is.
+ * `contents` maps page id → its content (computed before anything moved). Returns the moved elements.
+ */
+function layout(order: AnyPage[], contents: Map<string, CanvasElement[]>, anchor?: { cx: number; y: number }): CanvasElement[] {
+  if (!order.length) return [];
+  const a = anchor ?? { cx: order[0].x + W(order[0]) / 2, y: order[0].y };
+  const out: CanvasElement[] = [];
+  let y = a.y;
+  for (const p of order) {
+    const nx = a.cx - W(p) / 2;
+    const dx = nx - p.x, dy = y - p.y;
+    if (Math.abs(dx) > 0.01 || Math.abs(dy) > 0.01) {
+      out.push({ ...p, x: nx, y });
+      // anchored annotations follow their page by themselves (only the page record is written);
+      // older unanchored ones are moved once and become anchored in the process
+      for (const c of contents.get(p.id) ?? []) if (!c.pageId || !anchoringEnabled()) out.push({ ...c, x: c.x + dx, y: c.y + dy } as CanvasElement);
+    } else if (!(p.id in useBoard.getState().elements)) {
+      out.push(p); // a new page that happens to be in place already
+    }
+    y += H(p) + PAGE_GAP;
+  }
+  return out;
+}
+
+function contentsMap(pages: AnyPage[], elements: Record<string, CanvasElement>) {
+  const m = new Map<string, CanvasElement[]>();
+  for (const p of pages) m.set(p.id, contentsOf(p, elements));
+  return m;
+}
+
+function anchorOf(pages: AnyPage[]) {
+  if (pages.length) return { cx: pages[0].x + W(pages[0]) / 2, y: pages[0].y };
+  const c = viewportCenter();
+  return { cx: c.x, y: c.y - 200 };
+}
+
+const lowestZ = () => Math.min(0, ...Object.values(useBoard.getState().elements).map((e) => e.z)) - 1;
+
+// ---------- navigation ----------
+export function goToPage(p: AnyPage) {
+  const st = useBoard.getState();
+  const cnv = document.querySelector('[data-testid="canvas"]') as HTMLElement | null;
+  if (!cnv) return;
+  let scale = st.camera.scale;
+  const fit = (cnv.clientWidth - 80) / W(p);
+  if (W(p) * scale > cnv.clientWidth - 40 || scale < fit * 0.4) scale = Math.min(1.5, fit);
+  st.setCamera({ scale, x: cnv.clientWidth / 2 - (p.x + W(p) / 2) * scale, y: 104 - p.y * scale });
+}
+
+/** The page under the middle of the screen (or nearest to it). */
+export function currentPage(pages: AnyPage[], cam: { x: number; y: number; scale: number }, viewW: number, viewH: number) {
+  if (!pages.length) return null;
+  const cx = (viewW / 2 - cam.x) / cam.scale, cy = (viewH / 2 - cam.y) / cam.scale;
+  let best = pages[0], bestD = Infinity;
+  for (const p of pages) {
+    const dx = Math.max(p.x - cx, 0, cx - (p.x + W(p)));
+    const dy = Math.max(p.y - cy, 0, cy - (p.y + H(p)));
+    const d = Math.hypot(dx, dy);
+    if (d < bestD) (best = p), (bestD = d);
+  }
+  return best;
+}
+
+// ---------- add / delete / duplicate / reorder ----------
+export interface NewPageOpts {
+  bg?: BgSettings;
+  landscape?: boolean;
+  where?: { id: string; side: 'before' | 'after' } | null; // default: at the end
+}
+
+export function addBlankPage(opts: NewPageOpts = {}): PageElement | undefined {
+  const st = useBoard.getState();
+  if (!st.boardId) return;
+  const pages = orderedPages(st.elements);
+  const ref = opts.where ? (st.elements[opts.where.id] as AnyPage | undefined) : pages[pages.length - 1];
+  let w = A4.w, h = A4.h;
+  if (opts.landscape) [w, h] = [A4.h, A4.w];
+  else if (ref && opts.landscape === undefined && ref.type === 'pdfpage') [w, h] = [W(ref), H(ref)]; // match the PDF's paper size
+  else if (ref && opts.landscape === undefined && ref.type === 'page') [w, h] = [W(ref), H(ref)];
+  const bg: BgSettings = opts.bg ?? (ref?.type === 'page' ? ref.bg : { kind: 'plain', paper: '#ffffff' });
+  const page: PageElement = {
+    id: uid(), boardId: st.boardId, type: 'page', x: 0, y: 0, width: w, height: h, bg,
+    rotation: 0, scaleX: 1, scaleY: 1, z: lowestZ(), locked: true, updatedAt: 0,
+  };
+  const order = [...pages];
+  const i = opts.where ? order.findIndex((p) => p.id === opts.where!.id) : -1;
+  if (i < 0) order.push(page);
+  else order.splice(opts.where!.side === 'before' ? i : i + 1, 0, page);
+  const anchor = anchorOf(pages);
+  const changes = layout(order, contentsMap(pages, st.elements), anchor);
+  if (!changes.some((c) => c.id === page.id)) changes.push({ ...page, x: anchor.cx - w / 2, y: anchor.y });
+  st.commit(changes);
+  const placed = changes.find((c) => c.id === page.id) as PageElement;
+  setTimeout(() => goToPage(placed), 0);
+  return placed;
+}
+
+export function deletePages(ids: string[]) {
+  const st = useBoard.getState();
+  const pages = orderedPages(st.elements);
+  const doomed = new Set(ids);
+  const cm = contentsMap(pages, st.elements);
+  const gone: CanvasElement[] = [];
+  for (const id of ids) {
+    const p = st.elements[id];
+    if (!p || !isPage(p)) continue;
+    if (p.type === 'pdfpage') {
+      // PDF pages are only hidden from the arrangement: the original PDF and the page's ink stay, restorable.
+      gone.push({ ...p, hidden: true });
+      for (const c of cm.get(id) ?? []) if (!c.pageId) gone.push({ ...c, deleted: true } as CanvasElement); // older unanchored ink
+    } else gone.push({ ...p, deleted: true }, ...(cm.get(id) ?? []).map((c) => ({ ...c, deleted: true }) as CanvasElement));
+  }
+  if (!gone.length) return;
+  const rest = pages.filter((p) => !doomed.has(p.id));
+  st.commit([...gone, ...layout(rest, cm, anchorOf(pages))]);
+  useToasts.getState().push(`${ids.length > 1 ? ids.length + ' pages' : 'Page'} deleted – Ctrl+Z to undo`, 'info');
+}
+
+export function duplicatePage(id: string) {
+  const st = useBoard.getState();
+  const pages = orderedPages(st.elements);
+  const p = st.elements[id] as AnyPage | undefined;
+  if (!p || !isPage(p)) return;
+  const cm = contentsMap(pages, st.elements);
+  let z = st.nextZ();
+  const copy = { ...p, id: uid(), label: p.label ? p.label + ' (copy)' : undefined, z: lowestZ() } as AnyPage;
+  const order = [...pages];
+  order.splice(order.findIndex((q) => q.id === id) + 1, 0, copy);
+  const changes = layout(order, cm, anchorOf(pages));
+  const placed = (changes.find((c) => c.id === copy.id) as AnyPage | undefined) ?? copy;
+  if (!changes.some((c) => c.id === copy.id)) changes.push(placed);
+  // copy the original's content onto the new page at the same spot relative to the page
+  for (const c of cm.get(id) ?? []) {
+    changes.push({ ...c, id: uid(), z: z++, pageId: undefined, docId: undefined, rel: undefined, x: placed.x + (c.x - p.x), y: placed.y + (c.y - p.y) } as CanvasElement);
+  }
+  st.commit(changes);
+}
+
+/** Move page `id` to position `toIndex` in notebook order. Its ink travels with it. */
+export function reorderPage(id: string, toIndex: number) {
+  const st = useBoard.getState();
+  const pages = orderedPages(st.elements);
+  const from = pages.findIndex((p) => p.id === id);
+  if (from < 0) return;
+  const order = [...pages];
+  const [p] = order.splice(from, 1);
+  order.splice(Math.max(0, Math.min(order.length, toIndex)), 0, p);
+  if (order.every((q, i) => q.id === pages[i].id)) return;
+  st.commit(layout(order, contentsMap(pages, st.elements), anchorOf(pages)));
+}
+
+export function renamePage(id: string, label: string) {
+  const st = useBoard.getState();
+  const p = st.elements[id];
+  if (p && isPage(p)) st.commit([{ ...p, label: label.trim() || undefined }]);
+}
+
+export function setPageBg(id: string, bg: BgSettings) {
+  const st = useBoard.getState();
+  const p = st.elements[id];
+  if (p?.type === 'page') st.commit([{ ...p, bg }], { merge: true }); // slider drags = one undo step
+}
+
+/** Append freshly created pages (e.g. an imported PDF) to the end of the notebook column. */
+export function appendPages(newPages: AnyPage[], where?: { id: string; side: 'before' | 'after' }) {
+  const st = useBoard.getState();
+  const pages = orderedPages(st.elements);
+  const order = [...pages];
+  const i = where ? order.findIndex((p) => p.id === where.id) : -1;
+  order.splice(i < 0 ? order.length : where!.side === 'before' ? i : i + 1, 0, ...newPages);
+  const anchor = anchorOf(pages.length ? pages : newPages);
+  const changes = layout(order, contentsMap(pages, st.elements), anchor);
+  const ids = new Set(changes.map((c) => c.id));
+  for (const p of newPages) if (!ids.has(p.id)) changes.push(p);
+  st.commit(changes);
+  return changes.filter((c) => newPages.some((n) => n.id === c.id)) as AnyPage[];
+}
+
+// ---------- PDF safety ----------
+/** Pages of an imported PDF that were deleted on this board (the original file is never modified). */
+export function missingPdfPages(elements: Record<string, CanvasElement>) {
+  const byDoc = new Map<string, { title: string; count: number; have: Set<number> }>();
+  for (const h of hiddenPages()) if (h.type === 'pdfpage' && !byDoc.has(h.pdfAssetId)) byDoc.set(h.pdfAssetId, { title: h.title, count: h.pageCount, have: new Set() });
+  for (const e of Object.values(elements)) {
+    if (e.type !== 'pdfpage') continue;
+    const d = byDoc.get(e.pdfAssetId) ?? { title: e.title, count: e.pageCount, have: new Set<number>() };
+    d.have.add(e.pageIndex);
+    byDoc.set(e.pdfAssetId, d);
+  }
+  return [...byDoc.entries()]
+    .map(([pdfAssetId, d]) => ({ pdfAssetId, title: d.title, missing: Array.from({ length: d.count }, (_, i) => i).filter((i) => !d.have.has(i)) }))
+    .filter((d) => d.missing.length);
+}
+
+/** Bring back deleted pages of a PDF from the untouched original, each after its nearest earlier page. */
+export async function restorePdfPages(pdfAssetId: string) {
+  const st = useBoard.getState();
+  const info = missingPdfPages(st.elements).find((d) => d.pdfAssetId === pdfAssetId);
+  if (!info) return;
+  const hiddenHere = hiddenPages().filter((p): p is PdfPageElement => p.type === 'pdfpage' && p.pdfAssetId === pdfAssetId);
+  const doc = await pdfDoc(pdfAssetId);
+  const sample = Object.values(st.elements).find((e): e is PdfPageElement => e.type === 'pdfpage' && e.pdfAssetId === pdfAssetId) ?? hiddenHere[0];
+  for (const idx of info.missing) {
+    // a hidden page comes back as it was – same id, with its ink
+    const h = hiddenHere.find((p) => p.pageIndex === idx);
+    if (h) {
+      const cur = useBoard.getState();
+      const siblings = orderedPages(cur.elements).filter((p): p is PdfPageElement => p.type === 'pdfpage' && p.pdfAssetId === pdfAssetId);
+      const before = siblings.filter((p) => p.pageIndex < idx).pop();
+      appendPages([{ ...h, hidden: false }], before ? { id: before.id, side: 'after' } : siblings[0] ? { id: siblings[0].id, side: 'before' } : undefined);
+      continue;
+    }
+    const page = await doc.getPage(idx + 1);
+    const vp = page.getViewport({ scale: 1 });
+    const cur = useBoard.getState();
+    const siblings = orderedPages(cur.elements).filter((p): p is PdfPageElement => p.type === 'pdfpage' && p.pdfAssetId === pdfAssetId);
+    const before = siblings.filter((p) => p.pageIndex < idx).pop();
+    const el: PdfPageElement = {
+      ...sample, id: uid(), assetId: '', pageIndex: idx, label: undefined, width: vp.width * (96 / 72), height: vp.height * (96 / 72),
+      z: lowestZ(), updatedAt: 0, deleted: false,
+    };
+    appendPages([el], before ? { id: before.id, side: 'after' } : siblings[0] ? { id: siblings[0].id, side: 'before' } : undefined);
+  }
+  useToasts.getState().push(`Restored ${info.missing.length} page${info.missing.length > 1 ? 's' : ''} of “${info.title}”`, 'success');
+}
+
+export async function downloadOriginalPdf(pdfAssetId: string, title: string) {
+  const blob = await loadAssetBlob(pdfAssetId);
+  if (!blob) return useToasts.getState().push('The original PDF is not available on this device yet', 'error');
+  download(blob, `${title}.pdf`);
+}
+
+// ---------- thumbnails ----------
+export async function pageThumbnail(p: AnyPage, elements: Record<string, CanvasElement>, width = 132): Promise<string | null> {
+  const scale = width / W(p);
+  const c = document.createElement('canvas');
+  c.width = Math.round(width);
+  c.height = Math.round(H(p) * scale);
+  const ctx = c.getContext('2d')!;
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, c.width, c.height);
+  if (p.type === 'pdfpage') {
+    const img = (p.assetId ? await loadImage(p.assetId).catch(() => null) : null) ?? (await pdfThumbnail(p, c.width).catch(() => null));
+    if (img) ctx.drawImage(img, 0, 0, c.width, c.height);
+    const ink = overlapping(p, elements);
+    if (ink.length) {
+      const layer = await renderElements(ink, { region: pageRect(p), pixelRatio: scale, background: null, maxPixels: 400_000 });
+      if (layer) ctx.drawImage(layer, 0, 0, c.width, c.height);
+    }
+  } else {
+    const layer = await renderElements([p, ...overlapping(p, elements)], { region: pageRect(p), pixelRatio: scale, background: '#ffffff', maxPixels: 400_000 });
+    if (layer) ctx.drawImage(layer, 0, 0, c.width, c.height);
+  }
+  return c.toDataURL('image/jpeg', 0.75);
+}
+
+// ---------- export ----------
+/**
+ * Every visible page (PDF and blank) in notebook order, with ink, as one new PDF built locally in the browser.
+ * PDF pages are copied from the untouched original (text stays selectable); ink is laid on top.
+ * `to: 'download'` saves a file; `to: 'drive'` uploads ONE copy to Google Drive (only when the user asks).
+ */
+export async function exportPagesPdf(to: 'download' | 'drive' = 'download') {
+  const st = useBoard.getState();
+  const pages = orderedPages(st.elements);
+  if (!pages.length) return useToasts.getState().push('This board has no pages yet', 'info');
+  const tid = useToasts.getState().push('Building PDF of pages…', 'progress');
+  try {
+    const { PDFDocument, degrees } = await import('pdf-lib');
+    const out = await PDFDocument.create();
+    const sources = new Map<string, Awaited<ReturnType<typeof PDFDocument.load>>>();
+    for (let i = 0; i < pages.length; i++) {
+      const p = pages[i];
+      useToasts.getState().update(tid, `Building PDF – page ${i + 1}/${pages.length}`);
+      const anns = overlapping(p, st.elements);
+      if (p.type === 'pdfpage') {
+        let src = sources.get(p.pdfAssetId);
+        if (!src) {
+          const blob = await loadAssetBlob(p.pdfAssetId);
+          if (!blob) throw new Error(`The original of “${p.title}” isn't on this device`);
+          src = await PDFDocument.load(await blob.arrayBuffer(), { ignoreEncryption: true });
+          sources.set(p.pdfAssetId, src);
+        }
+        const [copied] = await out.copyPages(src, [p.pageIndex]);
+        const page = out.addPage(copied);
+        if (!anns.length) continue;
+        const c = await renderElements(anns, { region: pageRect(p), pixelRatio: 3, background: null });
+        if (!c) continue;
+        const png = await out.embedPng(await (await canvasToBlob(c)).arrayBuffer());
+        const { width, height } = page.getSize();
+        const rot = page.getRotation().angle % 360;
+        if (rot === 0) page.drawImage(png, { x: 0, y: 0, width, height });
+        else if (rot === 90) page.drawImage(png, { x: width, y: 0, width: height, height: width, rotate: degrees(90) });
+        else if (rot === 180) page.drawImage(png, { x: width, y: height, width, height, rotate: degrees(180) });
+        else page.drawImage(png, { x: 0, y: height, width: height, height: width, rotate: degrees(270) });
+      } else {
+        const r = pageRect(p);
+        const page = out.addPage([r.w * 0.75, r.h * 0.75]); // px → pt
+        const c = await renderElements([p, ...anns], { region: r, pixelRatio: 2.5, background: '#ffffff' });
+        if (!c) continue;
+        const img = await out.embedJpg(await (await canvasToBlob(c, 'image/jpeg', 0.92)).arrayBuffer());
+        page.drawImage(img, { x: 0, y: 0, width: r.w * 0.75, height: r.h * 0.75 });
+      }
+    }
+    const ws = useWorkspace.getState();
+    const name = ws.currentBoardId ? ws.nodes[ws.currentBoardId]?.name ?? 'pages' : 'pages';
+    out.setTitle(name);
+    const blob = new Blob([(await out.save()) as Uint8Array<ArrayBuffer>], { type: 'application/pdf' });
+    if (to === 'drive') {
+      const { useSync } = await import('./sync');
+      const { uploadExportToDrive } = await import('./drive');
+      const user = useSync.getState().user;
+      if (!user) throw new Error('Sign in with Google first (top-right sync button)');
+      useToasts.getState().update(tid, 'Saving a copy to Google Drive…');
+      const d = new Date();
+      const stamp = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}.${String(d.getMinutes()).padStart(2, '0')}`; // local time
+      await uploadExportToDrive(user.uid, blob, `${name} (exported ${stamp}).pdf`);
+      useToasts.getState().update(tid, `Saved a copy to Google Drive → “Inkspace Files”`, 'success', 5000);
+    } else {
+      download(blob, `${name}.pdf`);
+      useToasts.getState().update(tid, `PDF with ${pages.length} pages downloaded`, 'success');
+    }
+  } catch (e) {
+    console.error(e);
+    useToasts.getState().update(tid, 'PDF export failed: ' + (e as Error).message, 'error', 6000);
+  }
+}
+
+export { pdfPageImage };

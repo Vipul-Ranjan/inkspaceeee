@@ -169,6 +169,7 @@ export function hitTest(el: CanvasElement, wx: number, wy: number, r: number): b
     case 'arrow':
       return distToSeg(lx, ly, el.points[0], el.points[1], el.points[2], el.points[3]) <= lr + el.size / 2 + 2;
     case 'pdfpage':
+    case 'page':
       return false; // erasers never remove PDF pages
     default: {
       const b = localBounds(el);

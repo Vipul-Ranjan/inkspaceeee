@@ -1,8 +1,10 @@
 import { create } from 'zustand';
-import type { BackgroundKind, Camera, CanvasElement, EraserMode, SaveState, Tool } from '../types';
+import type { BgSettings, Camera, CanvasElement, CursorStyle, EraserMode, FingerMode, SaveState, StylusAction, Tool } from '../types';
 import { addSnapshot, getBoardElements, putElements } from '../lib/db';
 import { uid } from '../lib/geometry';
 import { notifyLocalChange } from '../lib/syncBus';
+import { isPageEl, toCanvas, toStored } from '../lib/anchors';
+import type { PageElement, PdfPageElement } from '../types';
 
 interface HistoryEntry {
   before: Record<string, CanvasElement | null>;
@@ -18,6 +20,26 @@ export const PALETTE = ['#111827', '#ef4444', '#f97316', '#eab308', '#22c55e', '
 export const HIGHLIGHTS = ['#fde047', '#86efac', '#93c5fd', '#f9a8d4', '#fdba74'];
 export const STICKY_COLORS = ['#fef08a', '#bbf7d0', '#bfdbfe', '#fbcfe8', '#fed7aa', '#e9d5ff'];
 
+export interface CursorPrefs {
+  style: CursorStyle; // for mouse / trackpad
+  stylusStyle: CursorStyle | 'same'; // separate choice while a pen hovers
+  size: number; // px
+  color: string;
+  brushCircle: boolean; // circle cursor follows the brush size
+}
+export interface StylusPrefs {
+  barrel: StylusAction; // side button held while writing
+  second: StylusAction; // eraser end / second button
+  longPress: StylusAction; // hold the pen still ~0.6 s, then drag
+  doubleTap: StylusAction; // two quick taps with the pen tip
+}
+export interface PenPrefs {
+  sensitivity: number; // 0..1.5 – how much pressure changes width
+  curve: 'soft' | 'linear' | 'firm';
+  fingerMode: FingerMode;
+  palmRejection: boolean;
+}
+
 interface BoardState {
   boardId: string | null;
   loading: boolean;
@@ -29,18 +51,28 @@ interface BoardState {
   stickyColor: string;
   eraserMode: EraserMode;
   eraserSize: number;
-  background: BackgroundKind;
+  /** Canvas background of the open board (synced on the board record). */
+  bg: BgSettings;
+  bgCustom: boolean; // true once the user customised it (then it's honoured in dark theme too)
+  prevTool: Tool;
+  /** After a long-press lasso, clicking empty space returns to this tool. */
+  returnTool: Tool | null;
+  showPages: boolean;
+  /** Per-device preferences (not synced: a tablet and a laptop usually want different ones). */
+  cursor: CursorPrefs;
+  stylus: StylusPrefs;
+  pen: PenPrefs;
   camera: Camera;
   undoStack: HistoryEntry[];
   redoStack: HistoryEntry[];
   saveState: SaveState;
   editingId: string | null;
   draft: CanvasElement | null; // a text element being typed that isn't committed yet
-  penOnly: boolean; // palm rejection: touch never draws, only pans/zooms
   straightHighlight: boolean; // highlighter draws ruler-straight lines
   version: number; // bumps on every change, for snapshotting
 
-  load: (boardId: string, background?: BackgroundKind) => Promise<void>;
+  load: (boardId: string, bg?: { bg: BgSettings; custom: boolean }) => Promise<void>;
+  setPrefs: <K extends 'cursor' | 'stylus' | 'pen'>(key: K, patch: Partial<BoardState[K]>) => void;
   /** Apply local edits (adds undo entry unless history=false). Deleted elements are passed with deleted:true. */
   commit: (els: CanvasElement[], opts?: { history?: boolean; merge?: boolean; before?: Record<string, CanvasElement | null> }) => void;
   /** Apply edits from the cloud without touching undo history or the outbox. */
@@ -58,6 +90,33 @@ interface BoardState {
 }
 
 const dirty = new Map<string, CanvasElement>();
+/**
+ * Stored form of every element of the open board (see lib/anchors.ts), including annotations of hidden
+ * pages. `elements` in the store is the canvas view derived from it.
+ */
+const stored = new Map<string, CanvasElement>();
+function storedPages() {
+  const m = new Map<string, PdfPageElement | PageElement>();
+  for (const e of stored.values()) if (isPageEl(e)) m.set(e.id, e);
+  return m;
+}
+function canvasView() {
+  const pages = storedPages();
+  const map: Record<string, CanvasElement> = {};
+  for (const r of stored.values()) {
+    const v = toCanvas(r, pages);
+    if (v) map[r.id] = v;
+  }
+  return map;
+}
+/** Pages that are hidden from the arrangement (for "restore"). */
+export function hiddenPages() {
+  return [...stored.values()].filter((e): e is PdfPageElement | PageElement => isPageEl(e) && !!e.hidden);
+}
+/** Stored annotations anchored to a page (including ones on hidden pages). */
+export function storedOnPage(pageId: string) {
+  return [...stored.values()].filter((e) => e.pageId === pageId && e.rel);
+}
 let flushTimer: number | undefined;
 let lastTs = 0;
 const stamp = () => (lastTs = Math.max(Date.now(), lastTs + 1));
@@ -86,25 +145,32 @@ export const useBoard = create<BoardState>((set, get) => ({
   fill: 'transparent',
   stickyColor: STICKY_COLORS[0],
   eraserMode: savedPrefs.eraserMode ?? 'stroke',
-  eraserSize: 16,
-  background: 'dots',
+  eraserSize: savedPrefs.eraserSize ?? 16,
+  bg: { kind: 'dots' },
+  bgCustom: false,
+  prevTool: 'select',
+  returnTool: null,
+  showPages: savedPrefs.showPages ?? true,
+  cursor: { style: 'crosshair', stylusStyle: 'same', size: 16, color: '#111827', brushCircle: true, ...(savedPrefs.cursor ?? {}) },
+  stylus: { barrel: 'eraser', second: 'eraser', longPress: 'lasso', doubleTap: 'toggle-eraser', ...(savedPrefs.stylus ?? {}) },
+  pen: { sensitivity: 1, curve: 'linear', fingerMode: savedPrefs.penOnly ? 'navigate' : 'draw', palmRejection: true, ...(savedPrefs.pen ?? {}) },
   camera: { x: 0, y: 0, scale: 1 },
   undoStack: [],
   redoStack: [],
   saveState: 'saved',
   editingId: null,
   draft: null,
-  penOnly: savedPrefs.penOnly ?? false,
   straightHighlight: savedPrefs.straightHighlight ?? true,
   version: 0,
 
-  async load(boardId, background) {
+  async load(boardId, bgInfo) {
     await get().flush();
     set({ loading: true, boardId, selected: [], editingId: null, undoStack: [], redoStack: [] });
     const els = await getBoardElements(boardId);
     if (get().boardId !== boardId) return;
-    const map: Record<string, CanvasElement> = {};
-    for (const e of els) if (!e.deleted) map[e.id] = e;
+    stored.clear();
+    for (const e of els) if (!e.deleted) stored.set(e.id, e);
+    const map = canvasView();
     const cam = (() => {
       try {
         return JSON.parse(localStorage.getItem('ink.cam.' + boardId) || 'null');
@@ -112,20 +178,44 @@ export const useBoard = create<BoardState>((set, get) => ({
         return null;
       }
     })();
-    set({ elements: map, loading: false, background: background ?? 'dots', camera: cam ?? { x: 80, y: 80, scale: 1 } });
+    set({ elements: map, loading: false, bg: bgInfo?.bg ?? { kind: 'dots' }, bgCustom: bgInfo?.custom ?? false, camera: cam ?? { x: 80, y: 80, scale: 1 } });
   },
 
   commit(els, opts = {}) {
     const { elements, undoStack } = get();
     const next = { ...elements };
     const entry: HistoryEntry = { before: {}, after: {} };
-    for (const raw of els) {
-      const e = { ...raw, updatedAt: stamp() } as CanvasElement;
+    const stamped = els.map((x) => ({ ...x, updatedAt: stamp() }) as CanvasElement);
+    for (const e of stamped) {
       entry.before[e.id] = opts.before && e.id in opts.before ? opts.before[e.id] : (elements[e.id] ?? null);
       entry.after[e.id] = e;
-      if (e.deleted) delete next[e.id];
-      else next[e.id] = e;
+    }
+    // Pages first (they're stored as-is), then annotations relative to the page they now sit on.
+    const movedPages = new Set<string>();
+    for (const e of stamped) {
+      if (!isPageEl(e)) continue;
+      if (e.deleted) stored.delete(e.id);
+      else stored.set(e.id, e);
       dirty.set(e.id, e);
+      movedPages.add(e.id);
+    }
+    const pages = storedPages();
+    const touched = new Set<string>(movedPages);
+    for (const e of stamped) {
+      if (isPageEl(e)) continue;
+      const raw = toStored(e, pages.values());
+      if (raw.deleted) stored.delete(raw.id);
+      else stored.set(raw.id, raw);
+      dirty.set(raw.id, raw);
+      touched.add(raw.id);
+    }
+    // Annotations anchored to a page that moved / was hidden follow it on screen (no extra writes).
+    if (movedPages.size) for (const r of stored.values()) if (r.pageId && movedPages.has(r.pageId)) touched.add(r.id);
+    for (const id of touched) {
+      const r = stored.get(id);
+      const view = r ? toCanvas(r, pages) : null;
+      if (view) next[id] = view;
+      else delete next[id];
     }
     const history = opts.history !== false;
     let stack = undoStack;
@@ -144,16 +234,27 @@ export const useBoard = create<BoardState>((set, get) => ({
   applyRemote(els) {
     const { elements, boardId } = get();
     const next = { ...elements };
-    let changed = false;
+    const touched = new Set<string>();
+    const movedPages = new Set<string>();
     for (const e of els) {
       if (e.boardId !== boardId) continue;
-      const local = elements[e.id] ?? dirty.get(e.id);
+      const local = dirty.get(e.id) ?? stored.get(e.id);
       if (local && local.updatedAt >= e.updatedAt) continue; // last-writer-wins per element
-      changed = true;
-      if (e.deleted) delete next[e.id];
-      else next[e.id] = e;
+      if (e.deleted) stored.delete(e.id);
+      else stored.set(e.id, e);
+      touched.add(e.id);
+      if (isPageEl(e)) movedPages.add(e.id);
     }
-    if (changed) set({ elements: next, selected: get().selected.filter((id) => next[id]) });
+    if (!touched.size) return;
+    const pages = storedPages();
+    if (movedPages.size) for (const r of stored.values()) if (r.pageId && movedPages.has(r.pageId)) touched.add(r.id);
+    for (const id of touched) {
+      const r = stored.get(id);
+      const view = r ? toCanvas(r, pages) : null;
+      if (view) next[id] = view;
+      else delete next[id];
+    }
+    set({ elements: next, selected: get().selected.filter((id) => next[id]) });
   },
 
   remove(ids) {
@@ -182,7 +283,7 @@ export const useBoard = create<BoardState>((set, get) => ({
     set({ redoStack: redoStack.slice(0, -1), undoStack: [...undoStack, entry] });
   },
 
-  setTool: (tool) => set({ tool, selected: tool === 'select' ? get().selected : [], editingId: null }),
+  setTool: (tool) => set({ tool, prevTool: tool !== get().tool ? get().tool : get().prevTool, selected: tool === 'select' ? get().selected : [], editingId: null }),
   setSelected: (selected) => set({ selected }),
   setCamera(camera) {
     set({ camera });
@@ -191,6 +292,10 @@ export const useBoard = create<BoardState>((set, get) => ({
   },
   set: (p) => {
     set(p);
+    persistPrefs();
+  },
+  setPrefs(key, patch) {
+    set({ [key]: { ...get()[key], ...patch } } as Partial<BoardState>);
     persistPrefs();
   },
   setStyle(key, s) {
@@ -241,7 +346,7 @@ function saveCamDebounced(id: string, c: Camera) {
 
 function persistPrefs() {
   const s = useBoard.getState();
-  localStorage.setItem('ink.prefs', JSON.stringify({ styles: s.styles, eraserMode: s.eraserMode, penOnly: s.penOnly, straightHighlight: s.straightHighlight }));
+  localStorage.setItem('ink.prefs', JSON.stringify({ styles: s.styles, eraserMode: s.eraserMode, eraserSize: s.eraserSize, straightHighlight: s.straightHighlight, showPages: s.showPages, cursor: s.cursor, stylus: s.stylus, pen: s.pen }));
 }
 
 // Flush immediately when the tab is hidden / closed so a refresh never loses strokes.

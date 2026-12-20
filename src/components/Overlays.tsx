@@ -1,10 +1,8 @@
-import { useState } from 'react';
-import { CheckCircle2, FileText, Info, Loader2, Maximize, Minus, Plus, XCircle } from 'lucide-react';
+import { CheckCircle2, Info, Loader2, Maximize, Minus, Plus, XCircle } from 'lucide-react';
 import { useBoard } from '../store/board';
 import { useToasts } from '../lib/toast';
 import { elementBounds, unionBounds } from '../lib/geometry';
 import { IconButton, cx } from './ui';
-import { goToPage, pdfDocsOnBoard } from '../lib/pdf';
 import { useRegisterSW } from 'virtual:pwa-register/react';
 
 export function zoomBy(factor: number) {
@@ -46,35 +44,6 @@ export function ZoomControls() {
       <IconButton title="Zoom to fit (Shift+1)" onClick={zoomToFit}>
         <Maximize size={16} />
       </IconButton>
-    </div>
-  );
-}
-
-export function PdfNavigator() {
-  const elements = useBoard((s) => s.elements);
-  const docs = pdfDocsOnBoard(elements);
-  const [open, setOpen] = useState<string | null>(null);
-  if (!docs.length) return null;
-  return (
-    <div data-overlay className="pointer-events-auto max-w-xs rounded-xl border border-slate-200 bg-white/95 p-1.5 shadow-float dark:border-white/10 dark:bg-[#1b1e25]/95">
-      {docs.map((d) => (
-        <div key={d.pdfAssetId}>
-          <button onClick={() => setOpen(open === d.pdfAssetId ? null : d.pdfAssetId)} className="flex w-full items-center gap-2 rounded-lg px-2 py-1 text-left text-[12px] text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-white/10">
-            <FileText size={14} className="text-red-500" />
-            <span className="flex-1 truncate">{d.title}</span>
-            <span className="text-slate-400">{d.pages.length}p</span>
-          </button>
-          {open === d.pdfAssetId && (
-            <div className="grid max-h-40 grid-cols-6 gap-1 overflow-y-auto p-1">
-              {d.pages.map((p) => (
-                <button key={p.id} onClick={() => goToPage(p)} className="rounded bg-slate-100 py-1 text-[11px] text-slate-600 hover:bg-brand-100 dark:bg-white/10 dark:text-slate-300">
-                  {p.pageIndex + 1}
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-      ))}
     </div>
   );
 }

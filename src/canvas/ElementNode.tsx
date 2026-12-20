@@ -4,6 +4,9 @@ import type Konva from 'konva';
 import type { CanvasElement, StrokeElement } from '../types';
 import { strokePath } from '../lib/geometry';
 import { useAssetImage } from '../lib/assets';
+import { usePdfPageImage } from '../lib/pdfRender';
+import type { PdfPageElement } from '../types';
+import { drawPattern, resolveBg } from '../lib/patterns';
 
 interface Props {
   el: CanvasElement;
@@ -50,6 +53,19 @@ function StrokeShape({ el, dark }: { el: StrokeElement; dark: boolean }) {
 
 function AssetImage({ assetId, width, height, pdf }: { assetId: string; width: number; height: number; pdf?: boolean }) {
   const { img, error } = useAssetImage(assetId);
+  return <ImageOrPlaceholder img={img} error={error} width={width} height={height} pdf={pdf} />;
+}
+/** Older imports stored a JPG per page. Use it if this device has it, otherwise render from the original PDF. */
+function LegacyPdfImage({ el }: { el: PdfPageElement }) {
+  const { img, error } = useAssetImage(el.assetId);
+  if (error) return <LazyPdfImage el={el} />;
+  return <ImageOrPlaceholder img={img} error={false} width={el.width} height={el.height} pdf />;
+}
+function LazyPdfImage({ el }: { el: PdfPageElement }) {
+  const { img, error } = usePdfPageImage(el, true);
+  return <ImageOrPlaceholder img={img} error={error} width={el.width} height={el.height} pdf />;
+}
+function ImageOrPlaceholder({ img, error, width, height, pdf }: { img: HTMLImageElement | null; error: boolean; width: number; height: number; pdf?: boolean }) {
   if (!img)
     return (
       <>
@@ -61,7 +77,7 @@ function AssetImage({ assetId, width, height, pdf }: { assetId: string; width: n
           verticalAlign="middle"
           fontSize={14}
           fill="#6b7280"
-          text={error ? 'File not available on this device yet (sign in to sync)' : 'Loading…'}
+          text={error ? 'File not available on this device yet (sign in to sync)' : pdf ? 'Rendering page…' : 'Loading…'}
         />
       </>
     );
@@ -163,12 +179,23 @@ function ElementNodeInner({ el, draggable, listening, dark, hidden, editing, onD
           <AssetImage assetId={el.assetId} width={el.width} height={el.height} />
         </Group>
       );
+    case 'page':
+      return (
+        <Group {...common}>
+          <Rect width={el.width} height={el.height} fill={resolveBg(el.bg, '#ffffff').paper} shadowColor="#000" shadowOpacity={0.15} shadowBlur={16} shadowOffsetY={4} />
+          <Shape
+            listening={false}
+            perfectDrawEnabled={false}
+            sceneFunc={(ctx) => drawPattern(ctx._context, el.bg, { x: 0, y: 0, w: el.width, h: el.height }, { page: true })}
+          />
+        </Group>
+      );
     case 'pdfpage':
       return (
         <Group {...common}>
           <Rect width={el.width} height={el.height} fill="#fff" shadowColor="#000" shadowOpacity={0.15} shadowBlur={16} shadowOffsetY={4} />
-          <AssetImage assetId={el.assetId} width={el.width} height={el.height} pdf />
-          <Text y={el.height + 8} width={el.width} align="center" text={`${el.title} · page ${el.pageIndex + 1} of ${el.pageCount}`} fontSize={13} fill={dark ? '#9ca3af' : '#6b7280'} listening={false} />
+          {el.assetId ? <LegacyPdfImage el={el} /> : <LazyPdfImage el={el} />}
+          <Text y={el.height + 8} width={el.width} align="center" text={el.label ? el.label : `${el.title} · page ${el.pageIndex + 1} of ${el.pageCount}`} fontSize={13} fill={dark ? '#9ca3af' : '#6b7280'} listening={false} />
         </Group>
       );
   }

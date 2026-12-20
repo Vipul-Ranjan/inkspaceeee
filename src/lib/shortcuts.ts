@@ -5,8 +5,22 @@ import type { Tool } from '../types';
 import { duplicateSelection } from './clipboard';
 import { resetZoom, zoomBy, zoomToFit } from '../components/Overlays';
 import { openShortcuts } from '../components/TopBar';
+import { currentPage, goToPage, orderedPages } from './pages';
+import { HIGHLIGHTS, PALETTE } from '../store/board';
 
-const KEYS: Record<string, Tool> = { v: 'select', h: 'hand', p: 'pen', b: 'pencil', m: 'highlighter', e: 'eraser', l: 'line', a: 'arrow', r: 'rect', o: 'ellipse', d: 'diamond', t: 'text', n: 'sticky', k: 'laser' };
+function pageStep(to: 'prev' | 'next' | 'first' | 'last') {
+  const st = useBoard.getState();
+  const pages = orderedPages(st.elements);
+  if (!pages.length) return false;
+  const cnv = document.querySelector('[data-testid="canvas"]') as HTMLElement;
+  const cur = currentPage(pages, st.camera, cnv.clientWidth, cnv.clientHeight);
+  const i = cur ? pages.findIndex((p) => p.id === cur.id) : 0;
+  const j = to === 'first' ? 0 : to === 'last' ? pages.length - 1 : to === 'prev' ? Math.max(0, i - 1) : Math.min(pages.length - 1, i + 1);
+  goToPage(pages[j]);
+  return true;
+}
+
+const KEYS: Record<string, Tool> = { s: 'lasso', v: 'select', h: 'hand', p: 'pen', b: 'pencil', m: 'highlighter', e: 'eraser', l: 'line', a: 'arrow', r: 'rect', o: 'ellipse', d: 'diamond', t: 'text', n: 'sticky', k: 'laser' };
 
 export function useShortcuts() {
   useEffect(() => {
@@ -34,6 +48,23 @@ export function useShortcuts() {
       if (mod) return;
 
       if (e.shiftKey && (e.code === 'Digit1')) return zoomToFit();
+      // pages
+      const pageKeys: Record<string, 'prev' | 'next' | 'first' | 'last'> = { PageUp: 'prev', PageDown: 'next', Home: 'first', End: 'last' };
+      if (pageKeys[e.key] && pageStep(pageKeys[e.key])) return e.preventDefault();
+      // quick tool / colour / size keys (handy for tablet express keys)
+      if (k === 'q') return st.setTool(st.prevTool);
+      const inkKey = st.tool === 'pencil' || st.tool === 'highlighter' ? st.tool : st.tool === 'text' ? 'text' : ['line', 'arrow', 'rect', 'ellipse', 'diamond'].includes(st.tool) ? 'shape' : 'pen';
+      if (/^[1-9]$/.test(e.key) && !e.shiftKey) {
+        const pal = inkKey === 'highlighter' ? HIGHLIGHTS : PALETTE;
+        const c = pal[+e.key - 1];
+        if (c) return st.setStyle(inkKey, { color: c });
+      }
+      if (e.key === ',' || e.key === '.') {
+        if (st.tool === 'eraser') return st.set({ eraserSize: Math.max(6, Math.min(80, st.eraserSize + (e.key === '.' ? 4 : -4))) });
+        const cur = st.styles[inkKey].size;
+        const next = e.key === '.' ? cur * 1.25 + 0.5 : Math.max(0.5, cur / 1.25 - 0.2);
+        return st.setStyle(inkKey, { size: Math.round(next * 2) / 2 });
+      }
       if (e.key === '?') return openShortcuts();
       if (e.key === 'Escape') return useBoard.setState({ selected: [], editingId: null });
       if ((e.key === 'Delete' || e.key === 'Backspace') && st.selected.length) return (e.preventDefault(), st.remove(st.selected));

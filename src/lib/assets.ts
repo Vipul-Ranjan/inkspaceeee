@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { getAsset, putAsset } from './db';
+import { getAsset, getAssetBySha, putAsset } from './db';
 import { uid } from './geometry';
 import type { AssetRecord } from '../types';
 import { notifyLocalChange } from './syncBus';
@@ -13,8 +13,35 @@ export const setRemoteAssetFetcher = (f: typeof remoteFetcher) => {
   remoteFetcher = f;
 };
 
-export async function createAsset(blob: Blob, name?: string): Promise<AssetRecord> {
-  const rec: AssetRecord = { id: uid(), mime: blob.type || 'application/octet-stream', blob, name, size: blob.size, createdAt: Date.now() };
+/** Set by the sync engine: finds a file with this fingerprint that's already in the cloud (any device). */
+let remoteBySha: ((sha: string) => Promise<{ id: string; driveFileId: string } | undefined>) | null = null;
+export const setRemoteShaLookup = (f: typeof remoteBySha) => {
+  remoteBySha = f;
+};
+
+export async function sha256(blob: Blob) {
+  const buf = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/**
+ * Store a user file (PDF or image). With `dedupe`, a file whose exact bytes were imported before –
+ * on this device or on any synced device – is reused instead of being stored and uploaded again.
+ */
+export async function createAsset(blob: Blob, name?: string, opts: { dedupe?: boolean } = {}): Promise<AssetRecord & { reused?: boolean }> {
+  const sha = await sha256(blob).catch(() => undefined);
+  if (opts.dedupe && sha) {
+    const local = await getAssetBySha(sha).catch(() => undefined);
+    if (local) return { ...local, reused: true };
+    const remote = await remoteBySha?.(sha).catch(() => undefined);
+    if (remote) {
+      // already uploaded from another device: keep the bytes locally, nothing to upload
+      const rec: AssetRecord = { id: remote.id, mime: blob.type || 'application/octet-stream', blob, name, size: blob.size, createdAt: Date.now(), driveFileId: remote.driveFileId, sha256: sha };
+      await putAsset(rec, false);
+      return { ...rec, reused: true };
+    }
+  }
+  const rec: AssetRecord = { id: uid(), mime: blob.type || 'application/octet-stream', blob, name, size: blob.size, createdAt: Date.now(), sha256: sha };
   await putAsset(rec);
   notifyLocalChange();
   return rec;
@@ -44,6 +71,12 @@ export function loadImage(id: string): Promise<HTMLImageElement> {
     })();
     p.catch(() => imgCache.delete(id));
     imgCache.set(id, p);
+    // keep memory bounded on big boards: forget the oldest decoded images (they reload on demand)
+    while (imgCache.size > 80) {
+      const oldest = imgCache.keys().next().value as string;
+      imgCache.delete(oldest);
+      ready.delete(oldest);
+    }
   }
   return p;
 }

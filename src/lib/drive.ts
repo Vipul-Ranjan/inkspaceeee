@@ -39,10 +39,31 @@ async function folderId(uid: string): Promise<string> {
   return id;
 }
 
-/** Files are private to your Drive (no sharing permissions are ever created). */
-export async function uploadToDrive(uid: string, blob: Blob, name: string, assetId: string): Promise<string> {
+/**
+ * Upload a user file (original PDF or inserted image). Files are private to your Drive – no sharing permissions
+ * are ever created. If a file with the same content fingerprint already exists in the Inkspace folder it is reused.
+ */
+export async function uploadToDrive(uid: string, blob: Blob, name: string, assetId: string, sha?: string): Promise<string> {
   const parent = await folderId(uid);
-  const meta = { name, parents: [parent], appProperties: { inkspaceAssetId: assetId } };
+  if (sha) {
+    const q = encodeURIComponent(`appProperties has { key='inkspaceSha256' and value='${sha}' } and trashed=false`);
+    const found = await (await call(`${API}/files?q=${q}&fields=files(id)&spaces=drive`)).json();
+    if (found.files?.[0]?.id) return found.files[0].id as string;
+  }
+  const props: Record<string, string> = { inkspaceAssetId: assetId };
+  if (sha) props.inkspaceSha256 = sha;
+  const meta = { name, parents: [parent], appProperties: props };
+  const form = new FormData();
+  form.append('metadata', new Blob([JSON.stringify(meta)], { type: 'application/json' }));
+  form.append('file', blob);
+  const res = await call(`${UPLOAD}/files?uploadType=multipart&fields=id`, { method: 'POST', body: form });
+  return (await res.json()).id;
+}
+
+/** Explicit "Save a copy to Google Drive" of an exported PDF. Only ever called from a button press. */
+export async function uploadExportToDrive(uid: string, blob: Blob, name: string): Promise<string> {
+  const parent = await folderId(uid);
+  const meta = { name, parents: [parent], appProperties: { inkspaceExport: '1' } };
   const form = new FormData();
   form.append('metadata', new Blob([JSON.stringify(meta)], { type: 'application/json' }));
   form.append('file', blob);

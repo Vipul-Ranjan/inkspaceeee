@@ -1,44 +1,95 @@
+import { useEffect, useState } from 'react';
 import {
-  ArrowUpRight, Circle, Ruler, Diamond, Eraser, FileUp, Hand, Highlighter, ImagePlus, Minus, MousePointer2, Pen, Pencil, Square, StickyNote, Type, Zap,
+  ArrowUpRight, ChevronDown, Circle, Diamond, Eraser, FileUp, Grid3x3, Hand, Highlighter, ImagePlus, Lasso, Minus, MousePointer2, Pen, Pencil, Redo2, Ruler, Square, StickyNote, Type, Undo2, Zap, BookOpen,
 } from 'lucide-react';
 import { HIGHLIGHTS, PALETTE, STICKY_COLORS, useBoard } from '../store/board';
 import type { Tool } from '../types';
-import { IconButton, cx } from './ui';
+import { IconButton, Menu, cx } from './ui';
 import { insertImageFiles, pickFiles } from '../lib/insert';
 import { importPdfFile } from '../lib/pdf';
+import { BackgroundPanel } from './BackgroundPanel';
+import { useWorkspace } from '../store/workspace';
 
-const TOOLS: { id: Tool; icon: React.ReactNode; label: string; key: string }[] = [
+type T = { id: Tool; icon: React.ReactNode; label: string; key: string };
+const NAV: T[] = [
   { id: 'select', icon: <MousePointer2 size={18} />, label: 'Select', key: 'V' },
+  { id: 'lasso', icon: <Lasso size={18} />, label: 'Lasso select', key: 'S' },
   { id: 'hand', icon: <Hand size={18} />, label: 'Pan', key: 'H' },
+];
+const INK: T[] = [
   { id: 'pen', icon: <Pen size={18} />, label: 'Pen', key: 'P' },
   { id: 'pencil', icon: <Pencil size={18} />, label: 'Pencil', key: 'B' },
   { id: 'highlighter', icon: <Highlighter size={18} />, label: 'Highlighter', key: 'M' },
   { id: 'eraser', icon: <Eraser size={18} />, label: 'Eraser', key: 'E' },
-  { id: 'line', icon: <Minus size={18} />, label: 'Line', key: 'L' },
-  { id: 'arrow', icon: <ArrowUpRight size={18} />, label: 'Arrow', key: 'A' },
+];
+export const SHAPES: T[] = [
   { id: 'rect', icon: <Square size={18} />, label: 'Rectangle', key: 'R' },
   { id: 'ellipse', icon: <Circle size={18} />, label: 'Circle / ellipse', key: 'O' },
   { id: 'diamond', icon: <Diamond size={18} />, label: 'Diamond (decision)', key: 'D' },
+  { id: 'line', icon: <Minus size={18} />, label: 'Line', key: 'L' },
+  { id: 'arrow', icon: <ArrowUpRight size={18} />, label: 'Arrow', key: 'A' },
+];
+const MORE: T[] = [
   { id: 'text', icon: <Type size={18} />, label: 'Text', key: 'T' },
   { id: 'sticky', icon: <StickyNote size={18} />, label: 'Sticky note', key: 'N' },
   { id: 'laser', icon: <Zap size={18} />, label: 'Laser pointer', key: 'K' },
 ];
 
+const Sep = () => <span className="mx-0.5 h-6 w-px shrink-0 bg-slate-200 dark:bg-white/10" />;
+
 export function Toolbar() {
   const tool = useBoard((s) => s.tool);
   const setTool = useBoard((s) => s.setTool);
+  const canUndo = useBoard((s) => s.undoStack.length > 0);
+  const canRedo = useBoard((s) => s.redoStack.length > 0);
+  const showPages = useBoard((s) => s.showPages);
+  const bg = useBoard((s) => s.bg);
+  const [lastShape, setLastShape] = useState<Tool>('rect');
+  useEffect(() => {
+    if (SHAPES.some((x) => x.id === tool)) setLastShape(tool);
+  }, [tool]);
+  const shape = SHAPES.find((x) => x.id === (SHAPES.some((x) => x.id === tool) ? tool : lastShape))!;
+  const btn = (t: T) => (
+    <IconButton key={t.id} testid={`tool-${t.id}`} title={`${t.label} (${t.key})`} active={tool === t.id} onClick={() => setTool(t.id)}>
+      {t.icon}
+    </IconButton>
+  );
+
   return (
-    <div data-overlay className="pointer-events-auto flex flex-col items-center gap-2">
-      <div className="flex items-center gap-0.5 rounded-2xl border border-slate-200 bg-white/95 p-1 shadow-float backdrop-blur dark:border-white/10 dark:bg-[#1b1e25]/95" data-testid="toolbar">
-        {TOOLS.map((t, i) => (
-          <span key={t.id} className="flex items-center">
-            {(i === 2 || i === 6 || i === 11) && <span className="mx-1 h-6 w-px bg-slate-200 dark:bg-white/10" />}
-            <IconButton testid={`tool-${t.id}`} title={`${t.label} (${t.key})`} active={tool === t.id} onClick={() => setTool(t.id)}>
-              {t.icon}
-            </IconButton>
-          </span>
-        ))}
-        <span className="mx-1 h-6 w-px bg-slate-200 dark:bg-white/10" />
+    <div data-overlay className="pointer-events-auto flex max-w-full flex-col items-center gap-2">
+      <div className="relative z-10 flex max-w-full flex-wrap items-center justify-center gap-0.5 rounded-2xl border border-slate-200 bg-white/95 p-1 shadow-float backdrop-blur dark:border-white/10 dark:bg-[#1b1e25]/95" data-testid="toolbar">
+        <IconButton title={showPages ? 'Hide page list' : 'Show page list'} active={showPages} onClick={() => useBoard.getState().set({ showPages: !showPages })} testid="toggle-pages">
+          <BookOpen size={18} />
+        </IconButton>
+        <Sep />
+        {NAV.map(btn)}
+        <Sep />
+        {INK.map(btn)}
+        <Sep />
+        <Menu
+          trigger={(open) => (
+            <span className="flex items-center">
+              <IconButton testid="tool-shape" title={`${shape.label} (${shape.key})`} active={SHAPES.some((x) => x.id === tool)} onClick={() => setTool(shape.id)}>
+                {shape.icon}
+              </IconButton>
+              <button title="More shapes" data-testid="shapes-menu" onClick={open} className="-ml-1 flex h-9 w-4 items-center justify-center rounded text-slate-400 hover:bg-slate-100 dark:hover:bg-white/10">
+                <ChevronDown size={12} />
+              </button>
+            </span>
+          )}
+        >
+          {(close) => (
+            <div className="flex gap-0.5 p-0.5">
+              {SHAPES.map((t) => (
+                <IconButton key={t.id} testid={`tool-${t.id}`} title={`${t.label} (${t.key})`} active={tool === t.id} onClick={() => (setTool(t.id), close())}>
+                  {t.icon}
+                </IconButton>
+              ))}
+            </div>
+          )}
+        </Menu>
+        {MORE.map(btn)}
+        <Sep />
         <IconButton title="Insert image (or paste / drop)" onClick={async () => insertImageFiles(await pickFiles('image/*'))}>
           <ImagePlus size={18} />
         </IconButton>
@@ -46,6 +97,29 @@ export function Toolbar() {
           for (const f of await pickFiles('application/pdf')) await importPdfFile(f);
         }}>
           <FileUp size={18} />
+        </IconButton>
+        <Menu
+          align="right"
+          trigger={(open) => (
+            <IconButton title="Board background" onClick={open} testid="bg-button">
+              <Grid3x3 size={18} />
+            </IconButton>
+          )}
+        >
+          {() => (
+            <BackgroundPanel
+              value={bg}
+              onChange={(b) => useWorkspace.getState().setBoardBg(b)}
+              onMakeDefault={(b) => useWorkspace.getState().setBoardBg(b, true)}
+            />
+          )}
+        </Menu>
+        <Sep />
+        <IconButton title="Undo (Ctrl+Z)" disabled={!canUndo} onClick={() => useBoard.getState().undo()} testid="undo">
+          <Undo2 size={18} />
+        </IconButton>
+        <IconButton title="Redo (Ctrl+Shift+Z / Ctrl+Y)" disabled={!canRedo} onClick={() => useBoard.getState().redo()} testid="redo">
+          <Redo2 size={18} />
         </IconButton>
       </div>
       <StylePanel />

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
-  AlertTriangle, Check, ChevronRight, Cloud, CloudOff, Download, FileDown, FileImage, FileText, Grid3x3, HardDrive, History, Keyboard, Loader2, LogIn, LogOut, Moon, MoreVertical, PanelLeftOpen, Redo2, RefreshCw, Rows3, Settings, Square, Sun, Undo2, Upload, CircleDot,
+  AlertTriangle, Check, ChevronRight, Cloud, CloudOff, Download, FileDown, FileImage, FileText, HardDrive, History, Keyboard, Loader2, LogIn, LogOut, Moon, MoreVertical, PanelLeftOpen, RefreshCw, Settings, Sun, Upload,
 } from 'lucide-react';
 import { useBoard } from '../store/board';
 import { pathOf, useWorkspace } from '../store/workspace';
@@ -9,20 +9,17 @@ import { firebaseConfigured, reconnectDrive, signIn, signOut } from '../lib/fire
 import { Button, IconButton, Menu, MenuItem, MenuSep, Modal, cx } from './ui';
 import { exportBackup, exportBoardPdf, exportBoardPng, restoreBackup, restoreSnapshot } from '../lib/exporters';
 import { pickFiles } from '../lib/insert';
-import { listSnapshots, addSnapshot, storageEstimate, type Snapshot } from '../lib/db';
-import { exportAnnotatedPdf, pdfDocsOnBoard } from '../lib/pdf';
+import { listSnapshots, addSnapshot, type Snapshot } from '../lib/db';
+import { exportPagesPdf } from '../lib/pages';
+import { PenSettings } from './PenSettings';
 import { toast } from '../lib/toast';
-import type { BackgroundKind } from '../types';
 
 export function TopBar() {
   const nodes = useWorkspace((s) => s.nodes);
   const current = useWorkspace((s) => s.currentBoardId);
   const sidebarOpen = useWorkspace((s) => s.sidebarOpen);
   const theme = useWorkspace((s) => s.theme);
-  const canUndo = useBoard((s) => s.undoStack.length > 0);
-  const canRedo = useBoard((s) => s.redoStack.length > 0);
-  const background = useBoard((s) => s.background);
-  const elements = useBoard((s) => s.elements);
+  const pageCount = useBoard((s) => Object.values(s.elements).filter((e) => e.type === 'page' || e.type === 'pdfpage').length);
   const [dialog, setDialog] = useState<null | 'history' | 'settings' | 'shortcuts' | 'sync'>(null);
   const path = pathOf(nodes, current);
   useEffect(() => {
@@ -30,7 +27,6 @@ export function TopBar() {
     window.addEventListener('ink:shortcuts', h);
     return () => window.removeEventListener('ink:shortcuts', h);
   }, []);
-  const pdfs = pdfDocsOnBoard(elements);
 
   return (
     <header className="pointer-events-none absolute inset-x-0 top-0 z-30 flex items-start justify-between gap-3 p-3">
@@ -53,35 +49,7 @@ export function TopBar() {
       </div>
 
       <div data-overlay className="pointer-events-auto flex items-center gap-0.5 rounded-xl border border-slate-200 bg-white/95 px-1 py-1 shadow-float dark:border-white/10 dark:bg-[#1b1e25]/95">
-        <IconButton title="Undo (Ctrl+Z)" disabled={!canUndo} onClick={() => useBoard.getState().undo()} testid="undo">
-          <Undo2 size={18} />
-        </IconButton>
-        <IconButton title="Redo (Ctrl+Shift+Z / Ctrl+Y)" disabled={!canRedo} onClick={() => useBoard.getState().redo()} testid="redo">
-          <Redo2 size={18} />
-        </IconButton>
-        <span className="mx-1 h-5 w-px bg-slate-200 dark:bg-white/10" />
         <SyncChip onClick={() => setDialog('sync')} />
-        <Menu
-          align="right"
-          trigger={(open) => (
-            <IconButton title="Background" onClick={open}>
-              <Grid3x3 size={18} />
-            </IconButton>
-          )}
-        >
-          {(close) =>
-            ([
-              ['dots', 'Dots', <CircleDot size={14} key="d" />],
-              ['grid', 'Grid (maths)', <Grid3x3 size={14} key="g" />],
-              ['lines', 'Notebook (ruled + margin)', <Rows3 size={14} key="l" />],
-              ['plain', 'Plain', <Square size={14} key="p" />],
-            ] as [BackgroundKind, string, React.ReactNode][]).map(([k, label, icon]) => (
-              <MenuItem key={k} icon={icon} hint={background === k ? '✓' : undefined} onClick={() => (close(), useWorkspace.getState().setBackground(k))}>
-                {label}
-              </MenuItem>
-            ))
-          }
-        </Menu>
         <Menu
           align="right"
           trigger={(open) => (
@@ -94,11 +62,11 @@ export function TopBar() {
             <>
               <MenuItem icon={<FileImage size={14} />} onClick={() => (close(), exportBoardPng())}>Board as PNG</MenuItem>
               <MenuItem icon={<FileText size={14} />} onClick={() => (close(), exportBoardPdf())}>Board as PDF</MenuItem>
-              {pdfs.map((d) => (
-                <MenuItem key={d.pdfAssetId} icon={<FileDown size={14} />} onClick={() => (close(), exportAnnotatedPdf(d.pdfAssetId))}>
-                  Annotated “{d.title.slice(0, 22)}”
+              {pageCount > 0 && (
+                <MenuItem icon={<FileDown size={14} />} onClick={() => (close(), exportPagesPdf())}>
+                  Pages as PDF ({pageCount})
                 </MenuItem>
-              ))}
+              )}
               <MenuSep />
               <MenuItem icon={<HardDrive size={14} />} onClick={() => (close(), exportBackup())}>Download full backup</MenuItem>
               <MenuItem icon={<Upload size={14} />} onClick={async () => {
@@ -123,7 +91,7 @@ export function TopBar() {
         >
           {(close) => (
             <>
-              <MenuItem icon={<Settings size={14} />} onClick={() => (close(), setDialog('settings'))}>Pen & settings</MenuItem>
+              <MenuItem icon={<Settings size={14} />} onClick={() => (close(), setDialog('settings'))}>Pen, stylus & cursor</MenuItem>
               <MenuItem icon={<Keyboard size={14} />} onClick={() => (close(), setDialog('shortcuts'))} hint="?">Keyboard shortcuts</MenuItem>
               <MenuItem icon={<RefreshCw size={14} />} onClick={() => {
                 close();
@@ -135,7 +103,7 @@ export function TopBar() {
         </Menu>
       </div>
       {dialog === 'history' && <HistoryDialog onClose={() => setDialog(null)} />}
-      {dialog === 'settings' && <SettingsDialog onClose={() => setDialog(null)} />}
+      {dialog === 'settings' && <PenSettings onClose={() => setDialog(null)} />}
       {dialog === 'shortcuts' && <ShortcutsDialog onClose={() => setDialog(null)} />}
       {dialog === 'sync' && <SyncDialog onClose={() => setDialog(null)} />}
     </header>
@@ -280,51 +248,13 @@ function HistoryDialog({ onClose }: { onClose: () => void }) {
   );
 }
 
-function SettingsDialog({ onClose }: { onClose: () => void }) {
-  const penOnly = useBoard((s) => s.penOnly);
-  const [est, setEst] = useState<StorageEstimate | null>(null);
-  useEffect(() => {
-    storageEstimate().then(setEst);
-  }, []);
-  const [pressure, setPressure] = useState<string>('Touch the box below with your stylus');
-  return (
-    <Modal title="Pen & settings" onClose={onClose}>
-      <label className="flex cursor-pointer items-start gap-3">
-        <input type="checkbox" className="mt-1 accent-brand-600" checked={penOnly} onChange={(e) => useBoard.getState().set({ penOnly: e.target.checked })} />
-        <span>
-          <b>Pen-only drawing (palm rejection)</b>
-          <br />
-          <span className="text-[12px] text-slate-500">Fingers and palms never draw – one finger pans, two fingers zoom. The stylus and mouse always draw. Recommended for touch-screen laptops and tablets.</span>
-        </span>
-      </label>
-      <div className="mt-5">
-        <b>Stylus test</b>
-        <div
-          className="mt-2 flex h-24 items-center justify-center rounded-xl border-2 border-dashed border-slate-300 text-[13px] text-slate-500 dark:border-white/20"
-          style={{ touchAction: 'none' }}
-          onPointerMove={(e) => e.buttons && setPressure(`${e.pointerType} · pressure ${e.pressure.toFixed(2)} · tilt ${e.tiltX}/${e.tiltY}${e.pointerType === 'pen' && (e.pressure === 0.5 || e.pressure === 0) ? ' – no pressure reported; check your tablet driver (Windows Ink)' : ''}`)}
-        >
-          {pressure}
-        </div>
-        <p className="mt-2 text-[12px] text-slate-500">
-          Wacom / XP-Pen / Huion on Windows: pressure works in Chrome & Edge when “Windows Ink” is enabled in the tablet driver. Pen side-button = right-click is ignored; the eraser end of the pen erases automatically.
-        </p>
-      </div>
-      {est && (
-        <p className="mt-5 text-[12px] text-slate-500">
-          Local storage used: {((est.usage ?? 0) / 1e6).toFixed(1)} MB of ~{((est.quota ?? 0) / 1e9).toFixed(1)} GB available to this site.
-        </p>
-      )}
-    </Modal>
-  );
-}
-
 const SHORTCUTS: [string, string][] = [
-  ['V', 'Select'], ['H / Space-drag / middle-drag', 'Pan'], ['P', 'Pen'], ['B', 'Pencil'], ['M', 'Highlighter (Shift = straight)'], ['E', 'Eraser'],
+  ['V', 'Select'], ['S', 'Lasso select'], ['H / Space-drag / middle-drag', 'Pan'], ['P', 'Pen'], ['B', 'Pencil'], ['M', 'Highlighter (Shift = straight)'], ['E', 'Eraser'],
   ['L / A', 'Line / Arrow (Shift = snap 45°)'], ['R / O / D', 'Rectangle / Ellipse / Diamond (Shift = square)'], ['T', 'Text'], ['N', 'Sticky note'], ['K', 'Laser pointer'],
   ['Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y', 'Undo / Redo'], ['Ctrl+C / X / V', 'Copy / Cut / Paste (also images & PDFs)'], ['Ctrl+D', 'Duplicate'], ['Ctrl+A', 'Select all'],
   ['Delete / Backspace', 'Delete selection'], ['Arrows (Shift = 10×)', 'Nudge selection'], ['[ / ]', 'Send back / Bring front'], ['Ctrl+wheel / pinch', 'Zoom'], ['Wheel / two fingers', 'Pan'],
-  ['Ctrl+0 / Shift+1', 'Reset zoom / Zoom to fit'], ['Ctrl++ / Ctrl+-', 'Zoom in / out'], ['Ctrl+\\', 'Toggle sidebar'], ['Esc', 'Deselect / finish typing'], ['Double-click', 'Edit text, sticky or shape label'],
+  ['Ctrl+0 / Shift+1', 'Reset zoom / Zoom to fit'], ['Ctrl++ / Ctrl+-', 'Zoom in / out'], ['Ctrl+\\', 'Toggle sidebar'], ['PgUp / PgDn / Home / End', 'Previous / next / first / last page'],
+  ['Q', 'Previous tool'], ['1 – 9', 'Colour 1–9 of current tool'], [', / .', 'Thinner / thicker (eraser too)'], ['Esc', 'Deselect / finish typing'], ['Double-click', 'Edit text, sticky or shape label'],
 ];
 function ShortcutsDialog({ onClose }: { onClose: () => void }) {
   return (

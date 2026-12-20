@@ -34,6 +34,8 @@ let dbPromise: Promise<IDBPDatabase<InkDB>> | null = null;
 
 export function db() {
   if (!dbPromise) {
+    // Keep the database at version 1: an older Inkspace build can't open a newer database version,
+    // so bumping it would break rolling back. New lookups live in the existing `meta` store instead.
     dbPromise = openDB<InkDB>('inkspace', 1, {
       upgrade(d) {
         d.createObjectStore('nodes', { keyPath: 'id' });
@@ -87,9 +89,27 @@ export async function getAsset(id: string) {
 }
 export async function putAsset(a: AssetRecord, queue = true) {
   const d = await db();
-  const tx = d.transaction(['assets', 'outbox'], 'readwrite');
+  const tx = d.transaction(['assets', 'outbox', 'meta'], 'readwrite');
   tx.objectStore('assets').put(a);
+  if (a.sha256) tx.objectStore('meta').put(a.id, 'sha:' + a.sha256); // content fingerprint → file id
   if (queue) tx.objectStore('outbox').put(ob('asset', '_', a.id));
+  await tx.done;
+}
+export async function getAssetBySha(sha: string) {
+  const d = await db();
+  const id = (await d.get('meta', 'sha:' + sha)) as string | undefined;
+  return id ? d.get('assets', id) : undefined;
+}
+/** Ids of local cache entries (rendered PDF pages / thumbnails) with a given prefix, oldest first. */
+export async function cacheKeys(prefix: string) {
+  const d = await db();
+  const keys = await d.getAllKeys('assets', IDBKeyRange.bound(prefix, prefix + '\uffff'));
+  return keys as string[];
+}
+export async function deleteAssets(ids: string[]) {
+  const d = await db();
+  const tx = d.transaction('assets', 'readwrite');
+  for (const id of ids) tx.store.delete(id);
   await tx.done;
 }
 export async function getAllAssets() {

@@ -1,5 +1,4 @@
-
-name: Deploy Inkspace
+name: Deploy to GitHub Pages
 
 on:
   push:
@@ -24,11 +23,8 @@ jobs:
         with:
           node-version: 20
           cache: npm
-
       - run: npm ci
-
-      - name: Build
-        run: npm run build
+      - run: npm run build
         env:
           BASE_PATH: /${{ github.event.repository.name }}/
           VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY }}
@@ -36,11 +32,9 @@ jobs:
           VITE_FIREBASE_PROJECT_ID: ${{ secrets.VITE_FIREBASE_PROJECT_ID }}
           VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID }}
           VITE_OWNER_EMAIL: ${{ secrets.VITE_OWNER_EMAIL }}
-
       - uses: actions/upload-pages-artifact@v3
         with:
           path: dist
-
   deploy:
     needs: build
     runs-on: ubuntu-latest

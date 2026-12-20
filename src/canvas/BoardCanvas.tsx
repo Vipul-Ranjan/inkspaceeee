@@ -10,11 +10,14 @@ import { stageRef, useLive } from './liveStore';
 import { TextEditor } from './TextEditor';
 import { insertImageFiles } from '../lib/insert';
 import { importPdfFile } from '../lib/pdf';
+import { cssBackground, rulingOf } from '../lib/patterns';
+import { INSTANT_ACTIONS, recordPen, shapePressure } from '../lib/stylus';
+import type { StylusAction, Tool } from '../types';
 
 Konva.dragButtons = [0];
 Konva.hitOnDragEnabled = false;
 
-type Mode = null | 'draw' | 'shape' | 'erase' | 'pan' | 'marquee' | 'laser' | 'pinch';
+type Mode = null | 'draw' | 'shape' | 'erase' | 'pan' | 'marquee' | 'laser' | 'pinch' | 'lasso' | 'ignore';
 
 interface Gesture {
   mode: Mode;
@@ -28,6 +31,10 @@ interface Gesture {
   eraseBefore?: Map<string, CanvasElement>;
   eraseCreated?: Set<string>;
   shift?: boolean;
+  downAt?: number; // ms, for tap / long-press detection
+  downSX?: number;
+  downSY?: number;
+  moved?: boolean; // moved beyond the tap threshold
 }
 
 const MIN_SCALE = 0.05;
@@ -44,12 +51,22 @@ export function BoardCanvas() {
   const spaceDown = useRef(false);
   const laser = useRef<{ x: number; y: number; t: number }[]>([]);
   const laserRaf = useRef(0);
+  const lassoPts = useRef<number[]>([]);
+  const lastPenAt = useRef(0);
+  const longPressTimer = useRef<number | undefined>(undefined);
+  const lastTap = useRef<{ t: number; sx: number; sy: number; ids: string[] } | null>(null);
+  const [pointerKind, setPointerKind] = useState<'mouse' | 'pen' | 'touch'>('mouse');
+  const pointerKindRef = useRef<string>('mouse');
+  const setPointerKindRef = (k: 'mouse' | 'pen' | 'touch') => {
+    pointerKindRef.current = k;
+    setPointerKind(k);
+  };
 
   const elements = useBoard((s) => s.elements);
   const selected = useBoard((s) => s.selected);
   const tool = useBoard((s) => s.tool);
   const camera = useBoard((s) => s.camera);
-  const background = useBoard((s) => s.background);
+  const background = useBoard((s) => s.bg);
   const editingId = useBoard((s) => s.editingId);
   const dark = useWorkspace((s) => s.theme === 'dark');
 
@@ -85,10 +102,10 @@ export function BoardCanvas() {
   const onLight = useMemo(() => {
     const set = new Set<string>();
     if (!dark) return set;
-    const lights = visible.filter((e) => e.type === 'pdfpage' || e.type === 'image' || e.type === 'sticky').map((e) => ({ z: e.z, b: boundsCache.current.get(e.id)!.b }));
+    const lights = visible.filter((e) => e.type === 'pdfpage' || e.type === 'page' || e.type === 'image' || e.type === 'sticky').map((e) => ({ z: e.z, b: boundsCache.current.get(e.id)!.b }));
     if (!lights.length) return set;
     for (const e of visible) {
-      if (e.type === 'pdfpage' || e.type === 'image' || e.type === 'sticky') continue;
+      if (e.type === 'pdfpage' || e.type === 'page' || e.type === 'image' || e.type === 'sticky') continue;
       const b = boundsCache.current.get(e.id)?.b;
       if (b && lights.some((l) => l.z < e.z && intersects(l.b, b))) set.add(e.id);
     }
@@ -153,7 +170,13 @@ export function BoardCanvas() {
       const st = useBoard.getState();
       const { sx, sy } = localXY(e);
 
+      recordPen(e);
+      if (e.pointerType === 'pen') lastPenAt.current = performance.now();
+      if (e.pointerType !== pointerKindRef.current && e.pointerType !== 'touch') setPointerKindRef(e.pointerType as 'mouse');
+
       if (isTouch(e)) {
+        // Palm rejection: ignore big contact patches and any touch while the pen is in use / hovering.
+        if (st.pen.palmRejection && (performance.now() - lastPenAt.current < 600 || Math.max(e.width || 0, e.height || 0) > 40)) return;
         touches.current.set(e.pointerId, { x: sx, y: sy });
         if (touches.current.size === 2) {
           // second finger: cancel any single-finger gesture and pinch
@@ -164,21 +187,36 @@ export function BoardCanvas() {
           return;
         }
         if (touches.current.size > 2) return;
-        // Palm rejection: in pen-only mode a single finger pans instead of drawing.
-        if (st.penOnly && st.tool !== 'select') return startPan(e, sx, sy);
+        // Finger mode: navigate = one finger pans; ignore = fingers only pinch-zoom; draw = like a pen
+        if (st.pen.fingerMode === 'ignore') return;
+        if (st.pen.fingerMode === 'navigate' && st.tool !== 'select') return startPan(e, sx, sy);
       }
       // a pen touching down ends any accidental palm pan
       if (e.pointerType === 'pen' && g.current.mode === 'pan' && g.current.pointerId !== e.pointerId) cancelGesture();
       if (g.current.mode && g.current.mode !== 'pan') return;
 
-      if (e.button === 1 || spaceDown.current || st.tool === 'hand' || (e.button === 2 && e.pointerType === 'mouse')) {
+      // Stylus buttons → user-chosen shortcut actions.
+      let action: StylusAction | null = null;
+      if (e.pointerType === 'pen') {
+        if (penEraser(e)) action = st.stylus.second;
+        else if (e.button === 2 || (e.buttons & 2) === 2) action = st.stylus.barrel;
+        else if (e.button === 1 || (e.buttons & 4) === 4) action = st.stylus.second;
+      }
+      if (action === 'none') return;
+      if (action && INSTANT_ACTIONS.includes(action)) {
+        runInstant(action);
+        g.current = { ...g.current, mode: 'ignore', pointerId: e.pointerId };
+        return;
+      }
+      if (e.button === 1 && e.pointerType !== 'pen' || spaceDown.current || st.tool === 'hand' || action === 'pan' || (e.button === 2 && e.pointerType === 'mouse')) {
         e.preventDefault();
         return startPan(e, sx, sy);
       }
       if (st.editingId) return; // clicking outside the editor blurs it first
 
       const w = toWorld(sx, sy);
-      const tool = penEraser(e) ? 'eraser' : st.tool;
+      const tool: Tool = action === 'eraser' ? 'eraser' : action === 'lasso' ? 'lasso' : action === 'highlighter' ? 'highlighter' : st.tool;
+      const isPen = e.pointerType === 'pen';
 
       if (tool === 'select') {
         const stage = stageRef.current!;
@@ -194,6 +232,11 @@ export function BoardCanvas() {
           stage.findOne('#' + geo.id)?.startDrag();
           return;
         }
+        if (st.returnTool) {
+          // empty-space tap after a long-press lasso: drop the selection and go back to writing
+          useBoard.setState({ selected: [], tool: st.returnTool, returnTool: null });
+          return;
+        }
         if (!e.shiftKey) st.setSelected([]);
         g.current = { mode: 'marquee', pointerId: e.pointerId, startX: w.x, startY: w.y, lastSX: sx, lastSY: sy, shift: e.shiftKey };
         el.setPointerCapture(e.pointerId);
@@ -201,7 +244,18 @@ export function BoardCanvas() {
       }
 
       el.setPointerCapture(e.pointerId);
-      const realPressure = e.pointerType === 'pen' && e.pressure > 0 && e.pressure !== 0.5;
+      const down = { downAt: performance.now(), downSX: sx, downSY: sy, moved: false };
+      if (tool === 'lasso') {
+        lassoPts.current = [w.x, w.y];
+        g.current = { mode: 'lasso', pointerId: e.pointerId, startX: w.x, startY: w.y, lastSX: sx, lastSY: sy, ...down };
+        drawLive();
+        return;
+      }
+      // Long press with the pen (still for ~0.55 s) → configured action, e.g. lasso.
+      if (isPen && st.stylus.longPress !== 'none' && (tool === 'pen' || tool === 'pencil' || tool === 'highlighter' || tool === 'eraser')) {
+        clearTimeout(longPressTimer.current);
+        longPressTimer.current = window.setTimeout(() => onLongPress(w.x, w.y), 550);
+      }
 
       if (tool === 'pen' || tool === 'pencil' || tool === 'highlighter') {
         const s = st.styles[tool];
@@ -214,18 +268,19 @@ export function BoardCanvas() {
           lastSY: sy,
           stroke: {
             kind: tool,
-            points: [w.x, w.y, e.pointerType === 'pen' ? e.pressure || 0.5 : 0.5],
+            points: [w.x, w.y, isPen ? shapePressure(e.pressure || 0.5, st.pen) : 0.5],
             color: s.color,
             size: s.size,
             opacity: tool === 'highlighter' ? 0.4 : tool === 'pencil' ? 0.9 : 1,
-            pressure: realPressure || e.pointerType === 'pen',
+            pressure: isPen,
           },
+          ...down,
         };
         drawLive();
         return;
       }
       if (tool === 'eraser') {
-        g.current = { mode: 'erase', pointerId: e.pointerId, startX: w.x, startY: w.y, lastSX: sx, lastSY: sy, eraseBefore: new Map(), eraseCreated: new Set() };
+        g.current = { mode: 'erase', pointerId: e.pointerId, startX: w.x, startY: w.y, lastSX: sx, lastSY: sy, eraseBefore: new Map(), eraseCreated: new Set(), ...down };
         eraseAt(w.x, w.y);
         return;
       }
@@ -256,6 +311,16 @@ export function BoardCanvas() {
       const { sx, sy } = localXY(e);
       const st = useBoard.getState();
       const gs = g.current;
+      if (e.pointerType === 'pen') {
+        lastPenAt.current = performance.now();
+        recordPen(e);
+      }
+      if (e.pointerType !== pointerKindRef.current && e.pointerType !== 'touch') setPointerKindRef(e.pointerType as 'mouse');
+      // anything beyond a few pixels is a stroke, not a tap / long-press
+      if (gs.mode && gs.pointerId === e.pointerId && !gs.moved && gs.downSX !== undefined && Math.hypot(sx - gs.downSX, sy - (gs.downSY ?? 0)) > 6) {
+        gs.moved = true;
+        clearTimeout(longPressTimer.current);
+      }
 
       if (isTouch(e) && touches.current.has(e.pointerId)) {
         touches.current.set(e.pointerId, { x: sx, y: sy });
@@ -273,9 +338,12 @@ export function BoardCanvas() {
 
       // eraser/pen hover cursor
       if (!gs.mode || gs.mode === 'erase') {
-        if (st.tool === 'eraser' || penEraser(e)) {
+        if (st.tool === 'eraser' || (penEraser(e) && st.stylus.second === 'eraser') || (e.pointerType === 'pen' && (e.buttons & 2) === 2 && st.stylus.barrel === 'eraser')) {
           const w = toWorld(sx, sy);
           useLive.getState().set({ cursor: { x: w.x, y: w.y, r: st.eraserSize / 2 / st.camera.scale } });
+        } else if (cursorFor(st, e.pointerType) === 'circle' && st.cursor.brushCircle && (st.tool === 'pen' || st.tool === 'pencil' || st.tool === 'highlighter')) {
+          const w = toWorld(sx, sy);
+          useLive.getState().set({ cursor: { x: w.x, y: w.y, r: Math.max(1.5, st.styles[st.tool].size / 2), brush: true, color: st.cursor.color } });
         } else if (useLive.getState().cursor) useLive.getState().set({ cursor: null });
       }
 
@@ -292,13 +360,23 @@ export function BoardCanvas() {
       const evts = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [];
       const samples = evts.length ? evts : [e];
 
+      if (gs.mode === 'ignore') return;
+      if (gs.mode === 'lasso') {
+        const r = containerRef.current!.getBoundingClientRect();
+        for (const ce of samples) {
+          const cw = toWorld(ce.clientX - r.left, ce.clientY - r.top);
+          lassoPts.current.push(cw.x, cw.y);
+        }
+        drawLive();
+        return;
+      }
       if (gs.mode === 'draw' && gs.stroke) {
         const r = containerRef.current!.getBoundingClientRect();
         const pts = gs.stroke.points;
         const minDist = 0.6 / st.camera.scale;
         if (gs.stroke.kind === 'highlighter' && (st.straightHighlight || e.shiftKey)) {
           const end = toWorld(e.clientX - r.left, e.clientY - r.top);
-          gs.stroke.points = straightLine(gs.startX, gs.startY, end.x, end.y, st.background === 'lines');
+          gs.stroke.points = straightLine(gs.startX, gs.startY, end.x, end.y, rulingAt(gs.startX, gs.startY));
           drawLive();
           return;
         }
@@ -306,7 +384,7 @@ export function BoardCanvas() {
           const w = toWorld(ce.clientX - r.left, ce.clientY - r.top);
           const lx = pts[pts.length - 3], ly = pts[pts.length - 2];
           if (Math.hypot(w.x - lx, w.y - ly) < minDist) continue;
-          pts.push(w.x, w.y, ce.pointerType === 'pen' ? ce.pressure || 0.5 : 0.5);
+          pts.push(w.x, w.y, ce.pointerType === 'pen' ? shapePressure(ce.pressure || 0.5, st.pen) : 0.5);
         }
         drawLive();
         return;
@@ -353,12 +431,15 @@ export function BoardCanvas() {
       }
       const gs = g.current;
       if (gs.pointerId !== e.pointerId || !gs.mode) return;
+      clearTimeout(longPressTimer.current);
       const st = useBoard.getState();
       try {
         el.releasePointerCapture(e.pointerId);
       } catch {
         /* not captured */
       }
+      const isTap = e.pointerType === 'pen' && !gs.moved && gs.downAt !== undefined && performance.now() - gs.downAt < 250;
+      const idsBefore = isTap ? new Set(Object.keys(st.elements)) : null;
 
       if (gs.mode === 'draw' && gs.stroke) {
         const s = gs.stroke;
@@ -383,14 +464,79 @@ export function BoardCanvas() {
         const shape = buildShape(gs.startX, gs.startY, w.x, w.y, e.shiftKey, uid());
         useLive.getState().set({ preview: null });
         if (shape) st.commit([shape]);
+      } else if (gs.mode === 'lasso') {
+        finishLasso();
       } else if (gs.mode === 'pan') {
         el.style.cursor = '';
       }
       g.current = { ...g.current, mode: null, pointerId: -1, stroke: undefined };
       drawLive();
+      // Double-tap with the pen tip on the same spot → configured action (default: pen ⇄ eraser)
+      if (isTap && idsBefore) {
+        const { sx, sy } = localXY(e);
+        const after = useBoard.getState();
+        const created = Object.keys(after.elements).filter((id) => !idsBefore.has(id));
+        const prev = lastTap.current;
+        if (prev && performance.now() - prev.t < 320 && Math.hypot(sx - prev.sx, sy - prev.sy) < 8 && after.stylus.doubleTap !== 'none') {
+          lastTap.current = null;
+          // remove the two tap dots (and their undo entries) before running the action
+          const dots = [...prev.ids, ...created].map((id) => after.elements[id]).filter(Boolean);
+          if (dots.length) {
+            after.commit(dots.map((d) => ({ ...d, deleted: true }) as CanvasElement), { history: false });
+            const gone = new Set(dots.map((d) => d.id));
+            useBoard.setState({ undoStack: useBoard.getState().undoStack.filter((h) => !Object.keys(h.after).every((k) => gone.has(k))) });
+          }
+          const a = after.stylus.doubleTap;
+          if (INSTANT_ACTIONS.includes(a)) runInstant(a);
+          else if (a === 'eraser' || a === 'highlighter' || a === 'lasso') after.setTool(a);
+        } else lastTap.current = { t: performance.now(), sx, sy, ids: created };
+      }
     };
 
+    function runInstant(a: StylusAction) {
+      const st = useBoard.getState();
+      if (a === 'undo') st.undo();
+      else if (a === 'redo') st.redo();
+      else if (a === 'toggle-eraser') st.setTool(st.tool === 'eraser' ? (st.prevTool === 'eraser' ? 'pen' : st.prevTool) : 'eraser');
+      else if (a === 'prev-tool') st.setTool(st.prevTool);
+    }
+
+    function onLongPress(wx: number, wy: number) {
+      const gs = g.current;
+      if (!gs.mode || gs.moved || (gs.mode !== 'draw' && gs.mode !== 'erase')) return;
+      const st = useBoard.getState();
+      const a = st.stylus.longPress;
+      if (gs.mode === 'erase') finishErase();
+      gs.stroke = undefined;
+      if (a === 'lasso') {
+        lassoPts.current = [wx, wy];
+        g.current = { ...gs, mode: 'lasso', moved: true };
+        navigator.vibrate?.(15);
+      } else if (a === 'pan') {
+        g.current = { ...gs, mode: 'pan', moved: true };
+      } else if (a === 'eraser') {
+        g.current = { ...gs, mode: 'erase', eraseBefore: new Map(), eraseCreated: new Set(), moved: true };
+      } else if (INSTANT_ACTIONS.includes(a)) {
+        runInstant(a);
+        g.current = { ...gs, mode: 'ignore', moved: true };
+      } else g.current = { ...gs, mode: 'ignore', moved: true };
+      drawLive();
+    }
+
+    function finishLasso() {
+      const st = useBoard.getState();
+      const poly = lassoPts.current;
+      lassoPts.current = [];
+      if (poly.length < 6) return;
+      const ids = Object.values(st.elements).filter((x) => !x.locked && x.type !== 'page' && x.type !== 'pdfpage' && insideLasso(x, poly)).map((x) => x.id);
+      if (!ids.length) return;
+      const from = st.tool === 'lasso' ? null : st.tool; // long-press from the pen: come back to it afterwards
+      useBoard.setState({ tool: 'select', selected: ids, returnTool: from, prevTool: st.tool === 'select' ? st.prevTool : st.tool });
+    }
+
     function cancelGesture() {
+      clearTimeout(longPressTimer.current);
+      lassoPts.current = [];
       const gs = g.current;
       if (gs.mode === 'erase') finishErase();
       g.current = { ...gs, mode: null, pointerId: -1, stroke: undefined };
@@ -401,9 +547,9 @@ export function BoardCanvas() {
 
     function lowestZ() {
       let min = 0;
-      for (const x of Object.values(useBoard.getState().elements)) if (x.type !== 'pdfpage' && x.type !== 'image' && x.z < min) min = x.z;
+      for (const x of Object.values(useBoard.getState().elements)) if (x.type !== 'pdfpage' && x.type !== 'page' && x.type !== 'image' && x.z < min) min = x.z;
       // highlighter goes under ink but above pdf pages/images
-      const pdfMax = Math.max(-1e9, ...Object.values(useBoard.getState().elements).filter((x) => x.type === 'pdfpage' || x.type === 'image').map((x) => x.z));
+      const pdfMax = Math.max(-1e9, ...Object.values(useBoard.getState().elements).filter((x) => x.type === 'pdfpage' || x.type === 'page' || x.type === 'image').map((x) => x.z));
       return pdfMax > -1e9 ? pdfMax + 0.5 : min - 1;
     }
 
@@ -414,7 +560,7 @@ export function BoardCanvas() {
       const els = st.elements;
       let next: Record<string, CanvasElement> | null = null;
       for (const x of Object.values(els)) {
-        if (x.locked || x.type === 'pdfpage') continue;
+        if (x.locked || x.type === 'pdfpage' || x.type === 'page') continue;
         if (st.eraserMode === 'point' && x.type === 'stroke') {
           if (!hitTest(x, wx, wy, r)) continue;
           const runs = splitStroke(x, wx, wy, r);
@@ -598,15 +744,19 @@ export function BoardCanvas() {
     const r = containerRef.current!.getBoundingClientRect();
     const at = toWorld(e.clientX - r.left, e.clientY - r.top);
     for (const f of files) {
-      if (f.type === 'application/pdf') await importPdfFile(f, at);
+      if (f.type === "application/pdf") await importPdfFile(f);
     }
     await insertImageFiles(files.filter((f) => f.type.startsWith('image/')), at);
   };
 
+  const cursorPrefs = useBoard((s) => s.cursor);
+  const bgCustom = useBoard((s) => s.bgCustom);
+  const inking = tool === 'pen' || tool === 'pencil' || tool === 'highlighter' || tool === 'lasso' || ['line', 'arrow', 'rect', 'ellipse', 'diamond'].includes(tool);
   const cursor =
-    tool === 'hand' ? 'grab' : tool === 'select' ? 'default' : tool === 'text' ? 'text' : tool === 'eraser' ? 'none' : tool === 'laser' ? 'pointer' : 'crosshair';
+    tool === 'hand' ? 'grab' : tool === 'select' ? 'default' : tool === 'text' ? 'text' : tool === 'eraser' ? 'none' : tool === 'laser' ? 'pointer'
+      : inking ? cursorCss(cursorFor({ cursor: cursorPrefs }, pointerKind), cursorPrefs, tool === 'lasso' ? false : cursorPrefs.brushCircle) : 'crosshair';
 
-  const bg = backgroundStyle(background, camera, dark);
+  const bg = cssBackground(background, camera, dark, bgCustom);
   const drawable = tool !== 'select';
 
   return (
@@ -674,6 +824,22 @@ export function BoardCanvas() {
                 c.fill(strokePath({ id: 'live', updatedAt: 0, points: s.points, kind: s.kind, size: s.size, pressure: s.pressure }, true));
                 c.restore();
               }
+              const lp = lassoPts.current;
+              if (lp.length >= 4) {
+                const sc = useBoard.getState().camera.scale;
+                c.save();
+                c.beginPath();
+                c.moveTo(lp[0], lp[1]);
+                for (let i = 2; i < lp.length; i += 2) c.lineTo(lp[i], lp[i + 1]);
+                c.closePath();
+                c.fillStyle = 'rgba(99,102,241,0.08)';
+                c.fill();
+                c.setLineDash([6 / sc, 4 / sc]);
+                c.lineWidth = 1.5 / sc;
+                c.strokeStyle = '#6366f1';
+                c.stroke();
+                c.restore();
+              }
               const pts = laser.current;
               if (pts.length > 1) {
                 const now = performance.now();
@@ -717,10 +883,12 @@ function LiveOverlay({ dark }: { dark: boolean }) {
             const c = ctx._context;
             c.beginPath();
             c.arc(cursor.x, cursor.y, cursor.r, 0, Math.PI * 2);
-            c.fillStyle = dark ? 'rgba(255,255,255,0.15)' : 'rgba(0,0,0,0.06)';
-            c.fill();
-            c.lineWidth = 1 / scale;
-            c.strokeStyle = dark ? '#e5e7eb' : '#374151';
+            if (!cursor.brush) {
+              c.fillStyle = dark ? 'rgba(255,255,255,0.15)' : 'rgba(0,0,0,0.06)';
+              c.fill();
+            }
+            c.lineWidth = (cursor.brush ? 1.5 : 1) / scale;
+            c.strokeStyle = cursor.brush && cursor.color ? cursor.color : dark ? '#e5e7eb' : '#374151';
             c.stroke();
           }}
         />
@@ -769,22 +937,19 @@ function buildShape(x1: number, y1: number, x2: number, y2: number, shift: boole
 function normRect(x1: number, y1: number, x2: number, y2: number): R {
   return { x: Math.min(x1, x2), y: Math.min(y1, y2), w: Math.abs(x2 - x1), h: Math.abs(y2 - y1) };
 }
-export const RULE_GAP = 32; // notebook line spacing (world units)
-export const MARGIN_X = 64; // red margin line position (world units)
-
 /**
- * Ruler-straight highlighter: near-horizontal drags snap flat, and on a ruled board the line
- * snaps onto the writing line it started on. Points are densely sampled so the partial eraser works.
+ * Ruler-straight highlighter: near-horizontal drags snap flat, and on ruled paper (canvas or a blank page)
+ * the line snaps onto the writing band it started in. Points are densely sampled so the partial eraser works.
  */
-function straightLine(x1: number, y1: number, x2: number, y2: number, ruled: boolean): number[] {
+function straightLine(x1: number, y1: number, x2: number, y2: number, rule: { gap: number; originY: number } | null): number[] {
   const ang = (Math.atan2(y2 - y1, x2 - x1) * 180) / Math.PI;
   const nearFlat = Math.abs(ang) < 10 || Math.abs(Math.abs(ang) - 180) < 10;
   let sy = y1, ey = y2;
   if (nearFlat) {
-    if (ruled) {
-      // centre of the writing band the stroke started in (text sits just above each rule)
-      const band = Math.floor((y1 + 1) / RULE_GAP);
-      sy = band * RULE_GAP + RULE_GAP / 2 - 1;
+    if (rule) {
+      const lineY = rule.originY - 1;
+      const band = Math.floor((y1 - lineY) / rule.gap);
+      sy = lineY + band * rule.gap + rule.gap / 2;
     }
     ey = sy;
   }
@@ -795,6 +960,16 @@ function straightLine(x1: number, y1: number, x2: number, y2: number, ruled: boo
   return out;
 }
 
+/** Which ruling is under a world point: a ruled blank page wins over the canvas background. */
+function rulingAt(x: number, y: number) {
+  const st = useBoard.getState();
+  for (const e of Object.values(st.elements)) {
+    if (e.type === 'page' && x >= e.x && x <= e.x + e.width && y >= e.y && y <= e.y + e.height) return rulingOf(e.bg, e.y);
+    if (e.type === 'pdfpage' && x >= e.x && x <= e.x + e.width && y >= e.y && y <= e.y + e.height) return null;
+  }
+  return rulingOf(st.bg, 0);
+}
+
 const round = (v: number, d = 2) => Math.round(v * 10 ** d) / 10 ** d;
 
 export function isTyping(e: KeyboardEvent) {
@@ -802,37 +977,61 @@ export function isTyping(e: KeyboardEvent) {
   return t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable);
 }
 
-function backgroundStyle(kind: string, c: Camera, dark: boolean): React.CSSProperties {
-  const base = dark ? '#0f1115' : '#f8fafc';
-  const ink = dark ? 'rgba(255,255,255,0.09)' : 'rgba(15,23,42,0.10)';
-  const step = 24 * c.scale;
-  let s = step;
-  while (s < 12) s *= 2; // keep pattern readable when zoomed out
-  const pos = `${c.x}px ${c.y}px`;
-  if (kind === 'dots')
-    return { backgroundColor: base, backgroundImage: `radial-gradient(${ink} ${Math.max(1, 1.2 * Math.min(1.5, c.scale))}px, transparent 0)`, backgroundSize: `${s}px ${s}px`, backgroundPosition: pos };
-  if (kind === 'grid')
-    return {
-      backgroundColor: base,
-      backgroundImage: `linear-gradient(${ink} 1px, transparent 1px), linear-gradient(90deg, ${ink} 1px, transparent 1px)`,
-      backgroundSize: `${s}px ${s}px`,
-      backgroundPosition: pos,
-    };
-  if (kind === 'lines') {
-    // Ruled notebook: blue lines every RULE_GAP world units + red margin line at x = MARGIN_X
-    let ls = RULE_GAP * c.scale;
-    while (ls < 8) ls *= 2;
-    const mx = c.x + MARGIN_X * c.scale;
-    const rule = dark ? 'rgba(96,165,250,0.22)' : 'rgba(59,130,246,0.28)';
-    const margin = dark ? 'rgba(248,113,113,0.45)' : 'rgba(239,68,68,0.55)';
-    const mw = Math.max(1, 1.5 * Math.min(1, c.scale));
-    return {
-      backgroundColor: dark ? '#111318' : '#fdfdf8',
-      backgroundImage: `linear-gradient(90deg, transparent ${mx}px, ${margin} ${mx}px, ${margin} ${mx + mw}px, transparent ${mx + mw}px), linear-gradient(${rule} 1px, transparent 1px)`,
-      backgroundSize: `100% 100%, 100% ${ls}px`,
-      backgroundPosition: `0 0, 0 ${c.y + (RULE_GAP - 1) * c.scale}px`,
-      backgroundRepeat: 'no-repeat, repeat',
-    };
+/** Which cursor style applies for this kind of pointer (a stylus can have its own). */
+export function cursorFor(st: { cursor: { style: string; stylusStyle: string } }, pointerType: string) {
+  return pointerType === 'pen' && st.cursor.stylusStyle !== 'same' ? st.cursor.stylusStyle : st.cursor.style;
+}
+
+const svgCursor = (svg: string, hot: number, fallback: string) =>
+  `url("data:image/svg+xml,${encodeURIComponent(svg)}") ${hot} ${hot}, ${fallback}`;
+
+/** Build a CSS cursor (SVG data URI) for a style, size and colour. */
+export function cursorCss(style: string, p: { size: number; color: string }, brushCircle = false) {
+  const S = Math.round(Math.max(6, Math.min(48, p.size)));
+  const h = S / 2;
+  const col = p.color;
+  switch (style) {
+    case 'arrow':
+      return 'default';
+    case 'none':
+      return 'none';
+    case 'dot': {
+      const r = Math.max(1.5, S / 6);
+      return svgCursor(`<svg xmlns="http://www.w3.org/2000/svg" width="${S}" height="${S}"><circle cx="${h}" cy="${h}" r="${r}" fill="${col}" stroke="white" stroke-width="1"/></svg>`, h, 'crosshair');
+    }
+    case 'circle':
+      if (brushCircle) return 'none'; // drawn on the canvas at the real brush size
+      return svgCursor(`<svg xmlns="http://www.w3.org/2000/svg" width="${S}" height="${S}"><circle cx="${h}" cy="${h}" r="${h - 1.5}" fill="none" stroke="white" stroke-width="2.5"/><circle cx="${h}" cy="${h}" r="${h - 1.5}" fill="none" stroke="${col}" stroke-width="1.2"/></svg>`, h, 'crosshair');
+    default: {
+      const g = Math.max(2, S / 6);
+      const line = (stroke: string, w: number) =>
+        `<path d="M${h} 1V${h - g}M${h} ${h + g}V${S - 1}M1 ${h}H${h - g}M${h + g} ${h}H${S - 1}" stroke="${stroke}" stroke-width="${w}" stroke-linecap="round"/>`;
+      return svgCursor(`<svg xmlns="http://www.w3.org/2000/svg" width="${S}" height="${S}">${line('white', 3)}${line(col, 1.3)}</svg>`, h, 'crosshair');
+    }
   }
-  return { backgroundColor: base };
+}
+
+/** Is an element inside a lasso polygon? Strokes need most of their points inside; others their centre. */
+function insideLasso(el: CanvasElement, poly: number[]) {
+  const inPoly = (x: number, y: number) => {
+    let inside = false;
+    for (let i = 0, j = poly.length - 2; i < poly.length; j = i, i += 2) {
+      const xi = poly[i], yi = poly[i + 1], xj = poly[j], yj = poly[j + 1];
+      if (yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+    }
+    return inside;
+  };
+  if (el.type === 'stroke') {
+    let n = 0, hit = 0;
+    const step = Math.max(3, Math.floor(el.points.length / 3 / 40) * 3);
+    for (let i = 0; i < el.points.length; i += step) {
+      const r = (el.rotation * Math.PI) / 180;
+      const lx = el.points[i] * el.scaleX, ly = el.points[i + 1] * el.scaleY;
+      n++;
+      if (inPoly(el.x + lx * Math.cos(r) - ly * Math.sin(r), el.y + lx * Math.sin(r) + ly * Math.cos(r))) hit++;
+    }
+    return n > 0 && hit / n >= 0.6;
+  }
+  const b = elementBounds(el);
+  return inPoly(b.x + b.w / 2, b.y + b.h / 2);
 }

@@ -1,6 +1,8 @@
-import type { BackgroundKind, CanvasElement } from '../types';
+import type { BgSettings, CanvasElement } from '../types';
 import { elementBounds, strokePath, unionBounds, type Rect } from './geometry';
 import { loadImage } from './assets';
+import { pdfPageImage } from './pdfRender';
+import { drawPattern } from './patterns';
 
 /**
  * Viewport-independent renderer used for PNG/PDF export and annotated-PDF export.
@@ -13,7 +15,7 @@ export interface RenderOpts {
   padding?: number;
   skipTypes?: CanvasElement['type'][];
   maxPixels?: number;
-  pattern?: BackgroundKind; // draw notebook lines / grid / dots behind content
+  canvasBg?: BgSettings; // draw the board's paper + pattern behind content
 }
 
 export async function renderElements(elements: CanvasElement[], opts: RenderOpts = {}): Promise<HTMLCanvasElement | null> {
@@ -38,7 +40,7 @@ export async function renderElements(elements: CanvasElement[], opts: RenderOpts
   }
   ctx.scale(pr, pr);
   ctx.translate(-region.x, -region.y);
-  if (opts.pattern) drawPattern(ctx, opts.pattern, region);
+  if (opts.canvasBg) drawPattern(ctx, opts.canvasBg, region, { fillPaper: true });
 
   // preload images
   const imgs = new Map<string, HTMLImageElement>();
@@ -48,7 +50,9 @@ export async function renderElements(elements: CanvasElement[], opts: RenderOpts
       .map(async (e) => {
         const id = (e as { assetId: string }).assetId;
         try {
-          imgs.set(id, await loadImage(id));
+          if (!id && e.type === 'pdfpage') imgs.set(`pdfr:${e.pdfAssetId}:${e.pageIndex}`, await pdfPageImage(e));
+          else if (e.type === 'pdfpage') imgs.set(id, await loadImage(id).catch(() => pdfPageImage(e))); // old JPG missing → original
+          else imgs.set(id, await loadImage(id));
         } catch {
           /* missing asset: drawn as placeholder */
         }
@@ -136,9 +140,12 @@ function drawOne(ctx: CanvasRenderingContext2D, e: CanvasElement, imgs: Map<stri
       ctx.shadowColor = 'transparent';
       drawText(ctx, e.text, 16, 16, e.width - 32, e.fontSize, '#1f2937', 1.35);
       break;
+    case 'page':
+      drawPattern(ctx, e.bg, { x: 0, y: 0, w: e.width, h: e.height }, { page: true, fillPaper: true });
+      break;
     case 'image':
     case 'pdfpage': {
-      const img = imgs.get(e.assetId);
+      const img = imgs.get(e.assetId || (e.type === 'pdfpage' ? `pdfr:${e.pdfAssetId}:${e.pageIndex}` : ''));
       if (e.type === 'pdfpage') {
         ctx.fillStyle = '#fff';
         ctx.fillRect(0, 0, e.width, e.height);
@@ -179,36 +186,6 @@ function drawText(
     ctx.fillText(l, align === 'center' ? x + (width - w) / 2 : x, yy + (size * (lh - 1)) / 2);
     yy += size * lh;
   }
-}
-
-function drawPattern(ctx: CanvasRenderingContext2D, kind: BackgroundKind, r: Rect) {
-  ctx.save();
-  if (kind === 'lines') {
-    ctx.fillStyle = '#fdfdf8';
-    ctx.fillRect(r.x, r.y, r.w, r.h);
-    ctx.strokeStyle = 'rgba(59,130,246,0.28)';
-    ctx.lineWidth = 1;
-    for (let y = Math.ceil(r.y / 32) * 32 - 1; y < r.y + r.h; y += 32) {
-      ctx.beginPath();
-      ctx.moveTo(r.x, y + 0.5);
-      ctx.lineTo(r.x + r.w, y + 0.5);
-      ctx.stroke();
-    }
-    if (64 > r.x && 64 < r.x + r.w) {
-      ctx.strokeStyle = 'rgba(239,68,68,0.55)';
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.moveTo(64.75, r.y);
-      ctx.lineTo(64.75, r.y + r.h);
-      ctx.stroke();
-    }
-  } else if (kind === 'grid') {
-    ctx.strokeStyle = 'rgba(15,23,42,0.10)';
-    ctx.lineWidth = 1;
-    for (let x = Math.ceil(r.x / 24) * 24; x < r.x + r.w; x += 24) (ctx.beginPath(), ctx.moveTo(x, r.y), ctx.lineTo(x, r.y + r.h), ctx.stroke());
-    for (let y = Math.ceil(r.y / 24) * 24; y < r.y + r.h; y += 24) (ctx.beginPath(), ctx.moveTo(r.x, y), ctx.lineTo(r.x + r.w, y), ctx.stroke());
-  }
-  ctx.restore();
 }
 
 export function canvasToBlob(c: HTMLCanvasElement, type = 'image/png', q?: number): Promise<Blob> {

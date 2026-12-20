@@ -7,7 +7,7 @@ import type { Rect } from '../lib/geometry';
 interface LiveState {
   preview: CanvasElement | null;
   marquee: Rect | null;
-  cursor: { x: number; y: number; r: number } | null;
+  cursor: { x: number; y: number; r: number; brush?: boolean; color?: string } | null;
   set: (p: Partial<LiveState>) => void;
 }
 export const useLive = create<LiveState>((set) => ({ preview: null, marquee: null, cursor: null, set }));

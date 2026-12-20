@@ -19,12 +19,18 @@ const check = (name, ok, extra = '') => {
   await page.goto(URL);
   await page.waitForSelector('[data-testid="canvas"]');
   await page.waitForTimeout(500);
+  await page.evaluate(() => __inkspace.board.getState().set({ showPages: false })); // this suite uses fixed canvas coordinates
+  await page.waitForTimeout(200);
   const count = () => page.evaluate(() => Object.keys(__inkspace.board.getState().elements).length);
   const els = () => page.evaluate(() => Object.values(__inkspace.board.getState().elements));
   const box = await page.locator('[data-testid="canvas"]').boundingBox();
   const cx = box.x, cy = box.y;
   const key = async (k) => { await page.mouse.click(cx + 5, cy + box.height - 5).catch(() => {}); await page.keyboard.press(k); };
-  const tool = (t) => page.click(`[data-testid="tool-${t}"]`);
+  const SHAPE = ['rect', 'ellipse', 'diamond', 'line', 'arrow'];
+  const tool = async (t) => {
+    if (SHAPE.includes(t)) await page.click('[data-testid="shapes-menu"]');
+    await page.click(`[data-testid="tool-${t}"]`);
+  };
   const drag = async (x1, y1, x2, y2, steps = 15) => {
     await page.mouse.move(cx + x1, cy + y1);
     await page.mouse.down();
@@ -54,14 +60,15 @@ const check = (name, ok, extra = '') => {
   check('stylus stroke records real pressure', !!ps && ps.pressure && Math.max(...pressures) - Math.min(...pressures) > 0.4, `range ${Math.min(...pressures).toFixed(2)}–${Math.max(...pressures).toFixed(2)}`);
 
   // ---- palm rejection: touch should not draw in pen-only mode
-  await page.evaluate(() => __inkspace.board.getState().set({ penOnly: true }));
+  await page.evaluate(() => __inkspace.board.getState().setPrefs('pen', { fingerMode: 'navigate' }));
   const before = await count();
+  await page.waitForTimeout(700); // palm rejection ignores touches for 0.6 s after the pen was used
   await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: cx + 700, y: cy + 300 }] });
   for (let i = 1; i < 8; i++) await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: cx + 700 + i * 15, y: cy + 300 + i * 5 }] });
   await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
   const cam = await page.evaluate(() => __inkspace.board.getState().camera);
   check('palm/touch does not draw in pen-only mode (pans instead)', (await count()) === before && cam.x !== 80, `camera.x=${cam.x.toFixed(0)}`);
-  await page.evaluate(() => { __inkspace.board.getState().set({ penOnly: false }); __inkspace.board.getState().setCamera({ x: 80, y: 80, scale: 1 }); });
+  await page.evaluate(() => { __inkspace.board.getState().setPrefs('pen', { fingerMode: 'draw' }); __inkspace.board.getState().setCamera({ x: 80, y: 80, scale: 1 }); });
 
   // ---- highlighter & pencil
   await tool('highlighter');
@@ -81,8 +88,8 @@ const check = (name, ok, extra = '') => {
   const fy = free.points.filter((_, i) => i % 3 === 1);
   check('freehand highlighter toggle', Math.max(...fy) - Math.min(...fy) > 3);
   await page.click('[data-testid="straight-toggle"]');
-  const bg = await page.evaluate(() => __inkspace.board.getState().background);
-  check('new boards default to notebook ruling', bg === 'lines', bg);
+  const bg = await page.evaluate(() => __inkspace.board.getState().bg.kind);
+  check('starter boards use notebook ruling', bg === 'lines', bg);
 
   // ---- shapes
   for (const [t, y] of [['rect', 200], ['ellipse', 200], ['diamond', 200]]) {
@@ -102,7 +109,7 @@ const check = (name, ok, extra = '') => {
   await page.keyboard.type('Hello Inkspace ∑ x²');
   await page.keyboard.press('Escape');
   e = await els();
-  check('text tool', e.some((x) => x.type === 'text' && x.text === 'Hello Inkspace ∑ x²'));
+  check('text tool', e.some((x) => x.type === 'text' && x.text === 'Hello Inkspace ∑ x²'), JSON.stringify(e.filter((x) => x.type === 'text').map((x) => x.text)) + ' tool=' + (await page.evaluate(() => __inkspace.board.getState().tool)));
 
   // ---- sticky
   await tool('sticky');
@@ -160,14 +167,14 @@ const check = (name, ok, extra = '') => {
   await page.keyboard.press('Escape');
 
   // ---- dialogs opened from the top bar must receive clicks (regression: sign-in button did nothing)
-  const penBefore = await page.evaluate(() => __inkspace.board.getState().penOnly);
+  const penBefore = await page.evaluate(() => __inkspace.board.getState().pen.palmRejection);
   const nBefore = await count();
-  await page.getByRole('button', { name: 'More' }).last().click();
-  await page.getByText('Pen & settings').click();
-  await page.locator('input[type=checkbox]').click();
-  const penAfter = await page.evaluate(() => __inkspace.board.getState().penOnly);
+  await page.locator('header').getByRole('button', { name: 'More', exact: true }).click();
+  await page.getByText('Pen, stylus & cursor').click();
+  await page.locator('input[type=checkbox]').first().click();
+  const penAfter = await page.evaluate(() => __inkspace.board.getState().pen.palmRejection);
   check('top-bar dialogs are clickable (and clicks don\'t draw underneath)', penAfter === !penBefore && (await count()) === nBefore);
-  await page.locator('input[type=checkbox]').click();
+  await page.locator('input[type=checkbox]').first().click();
   await page.keyboard.press('Escape');
 
   // ---- zoom & pan
@@ -241,7 +248,7 @@ const check = (name, ok, extra = '') => {
   await pg.waitForTimeout(300);
   await pg.screenshot({ path: '' + __dirname + '/out/shot-pdf.png' });
   await pg.click('[data-testid="export-menu"]');
-  const [dl] = await Promise.all([pg.waitForEvent('download'), pg.getByText(/Annotated/).click()]);
+  const [dl] = await Promise.all([pg.waitForEvent('download'), pg.getByText(/Pages as PDF/).click()]);
   const pth = '' + __dirname + '/out/annotated.pdf';
   await dl.saveAs(pth);
   const head = fs.readFileSync(pth).slice(0, 5).toString();
@@ -259,7 +266,7 @@ const check = (name, ok, extra = '') => {
   const [dl4] = await Promise.all([pg.waitForEvent('download'), pg.getByText('Download full backup').click()]);
   await dl4.saveAs('' + __dirname + '/out/backup.json');
   const bk = JSON.parse(fs.readFileSync('' + __dirname + '/out/backup.json', 'utf8'));
-  check('full backup file', bk.app === 'inkspace' && bk.elements.length > 10 && bk.assets.length >= 4, `${bk.nodes.length} nodes, ${bk.elements.length} objects, ${bk.assets.length} files`);
+  check('full backup file', bk.app === 'inkspace' && bk.elements.length > 10 && bk.assets.length >= 1 && bk.assets.some((a) => a.mime === 'application/pdf'), `${bk.nodes.length} nodes, ${bk.elements.length} objects, ${bk.assets.length} files`);
 
   // restore into a fresh browser profile
   const ctx2 = await browser.newContext({ viewport: { width: 1400, height: 860 } });
