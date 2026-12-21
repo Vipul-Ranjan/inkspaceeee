@@ -48,6 +48,7 @@ export function useShortcuts() {
       if (mod) return;
 
       if (e.shiftKey && (e.code === 'Digit1')) return zoomToFit();
+      if (e.key === '\\') return st.set({ toolbarMin: !st.toolbarMin });
       // pages
       const pageKeys: Record<string, 'prev' | 'next' | 'first' | 'last'> = { PageUp: 'prev', PageDown: 'next', Home: 'first', End: 'last' };
       if (pageKeys[e.key] && pageStep(pageKeys[e.key])) return e.preventDefault();

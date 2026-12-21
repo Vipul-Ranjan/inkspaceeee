@@ -10,6 +10,7 @@ import { stageRef, useLive } from './liveStore';
 import { TextEditor } from './TextEditor';
 import { insertImageFiles } from '../lib/insert';
 import { importPdfFile } from '../lib/pdf';
+import { erasable } from '../lib/erase';
 import { cssBackground, hexToRgb, rulingOf } from '../lib/patterns';
 import { inkFill, inkOpacity, type InkVariant } from '../lib/inks';
 import { INSTANT_ACTIONS, recordPen, shapePressure } from '../lib/stylus';
@@ -599,6 +600,7 @@ export function BoardCanvas() {
       let next: Record<string, CanvasElement> | null = null;
       for (const x of Object.values(els)) {
         if (x.locked || x.type === 'pdfpage' || x.type === 'page') continue;
+        if (!erasable(x, st.eraserTarget)) continue;
         if (st.eraserMode === 'point' && x.type === 'stroke') {
           if (!hitTest(x, wx, wy, r)) continue;
           const runs = splitStroke(x, wx, wy, r);

@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
-  ArrowUpRight, ChevronDown, Waves, Circle, Diamond, Eraser, FileUp, Grid3x3, Hand, Highlighter, ImagePlus, Lasso, Minus, MousePointer2, Pen, Pencil, Redo2, Ruler, Square, StickyNote, Type, Undo2, Zap, BookOpen,
+  ArrowUpRight, ChevronDown, ChevronsDown, ChevronsUp, Trash2, Waves, Circle, Diamond, Eraser, FileUp, Grid3x3, Hand, Highlighter, ImagePlus, Lasso, Minus, MousePointer2, Pen, Pencil, Redo2, Ruler, Square, StickyNote, Type, Undo2, Zap, BookOpen,
 } from 'lucide-react';
-import { HIGHLIGHTS, PALETTE, STICKY_COLORS, useBoard } from '../store/board';
+import { HIGHLIGHTS, PALETTE, STICKY_COLORS, useBoard, type EraserTarget } from '../store/board';
+import { clearWithEraser, clearableElements, viewedPage } from '../lib/erase';
 import type { Tool } from '../types';
 import { IconButton, Menu, cx } from './ui';
 import { insertImageFiles, pickFiles } from '../lib/insert';
@@ -36,6 +37,12 @@ const MORE: T[] = [
   { id: 'laser', icon: <Zap size={18} />, label: 'Laser pointer', key: 'K' },
 ];
 
+type InkKey = 'pen' | 'pencil' | 'highlighter' | 'shape' | 'text';
+function inkKeyOf(tool: Tool): InkKey | null {
+  if (tool === 'pen' || tool === 'pencil' || tool === 'highlighter' || tool === 'text') return tool;
+  return ['line', 'arrow', 'rect', 'ellipse', 'diamond'].includes(tool) ? 'shape' : null;
+}
+
 const Sep = () => <span className="mx-0.5 h-6 w-px shrink-0 bg-slate-200 dark:bg-white/10" />;
 
 export function Toolbar() {
@@ -50,11 +57,40 @@ export function Toolbar() {
     if (SHAPES.some((x) => x.id === tool)) setLastShape(tool);
   }, [tool]);
   const shape = SHAPES.find((x) => x.id === (SHAPES.some((x) => x.id === tool) ? tool : lastShape))!;
+  const min = useBoard((s) => s.toolbarMin);
+  const styles = useBoard((s) => s.styles);
+  const toggleMin = () => useBoard.getState().set({ toolbarMin: !min });
   const btn = (t: T) => (
     <IconButton key={t.id} testid={`tool-${t.id}`} title={`${t.label} (${t.key})`} active={tool === t.id} onClick={() => setTool(t.id)}>
       {t.icon}
     </IconButton>
   );
+
+  if (min) {
+    const cur = [...NAV, ...INK, ...SHAPES, ...MORE].find((x) => x.id === tool);
+    const key = inkKeyOf(tool);
+    return (
+      <div data-overlay className="pointer-events-auto">
+        <div className="flex items-center gap-0.5 rounded-full border border-slate-200 bg-white/95 p-1 shadow-float backdrop-blur dark:border-white/10 dark:bg-[#1b1e25]/95" data-testid="toolbar-min">
+          <IconButton title={`${cur?.label ?? 'Tool'}: expand the toolbar (\\)`} active onClick={toggleMin} className="!rounded-full">
+            {cur?.icon ?? <MousePointer2 size={18} />}
+          </IconButton>
+          {key && (
+            <span className="mx-1 h-4 w-4 rounded-full border border-black/10" style={{ background: styles[key].color }} title={`Colour ${styles[key].color}`} />
+          )}
+          <IconButton title="Undo (Ctrl+Z)" disabled={!canUndo} onClick={() => useBoard.getState().undo()} className="!rounded-full">
+            <Undo2 size={18} />
+          </IconButton>
+          <IconButton title="Redo (Ctrl+Shift+Z / Ctrl+Y)" disabled={!canRedo} onClick={() => useBoard.getState().redo()} className="!rounded-full">
+            <Redo2 size={18} />
+          </IconButton>
+          <IconButton title="Expand toolbar (\)" onClick={toggleMin} testid="toolbar-expand" className="!rounded-full">
+            <ChevronsDown size={18} />
+          </IconButton>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div data-overlay className="pointer-events-auto flex max-w-full flex-col items-center gap-2">
@@ -122,6 +158,10 @@ export function Toolbar() {
         <IconButton title="Redo (Ctrl+Shift+Z / Ctrl+Y)" disabled={!canRedo} onClick={() => useBoard.getState().redo()} testid="redo">
           <Redo2 size={18} />
         </IconButton>
+        <Sep />
+        <IconButton title="Minimise toolbar (\)" onClick={toggleMin} testid="toolbar-minimise">
+          <ChevronsUp size={18} />
+        </IconButton>
       </div>
       <StylePanel />
     </div>
@@ -146,27 +186,16 @@ function StylePanel() {
   const setStyle = useBoard((s) => s.setStyle);
   const fill = useBoard((s) => s.fill);
   const stickyColor = useBoard((s) => s.stickyColor);
-  const eraserMode = useBoard((s) => s.eraserMode);
-  const eraserSize = useBoard((s) => s.eraserSize);
   const set = useBoard((s) => s.set);
   const straight = useBoard((s) => s.straightHighlight);
 
-  const key = tool === 'pen' || tool === 'pencil' || tool === 'highlighter' ? tool : tool === 'text' ? 'text' : ['line', 'arrow', 'rect', 'ellipse', 'diamond'].includes(tool) ? 'shape' : null;
+  const recent = useBoard((s) => s.recentColors);
+  const recentTimer = useRef<number>();
+  const key = inkKeyOf(tool);
 
-  const panel = 'flex items-center gap-2 rounded-xl border border-slate-200 bg-white/95 px-3 py-2 shadow-float backdrop-blur dark:border-white/10 dark:bg-[#1b1e25]/95';
+  const panel = 'flex max-w-full flex-wrap items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white/95 px-3 py-2 shadow-float backdrop-blur dark:border-white/10 dark:bg-[#1b1e25]/95';
 
-  if (tool === 'eraser')
-    return (
-      <div className={panel}>
-        {(['stroke', 'point'] as const).map((m) => (
-          <button key={m} onClick={() => set({ eraserMode: m })} className={cx('rounded-lg px-2.5 py-1 text-[12px]', eraserMode === m ? 'bg-brand-100 text-brand-700 dark:bg-brand-500/25 dark:text-brand-100' : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-white/10')}>
-            {m === 'stroke' ? 'Erase whole strokes' : 'Erase parts'}
-          </button>
-        ))}
-        <span className="mx-1 h-5 w-px bg-slate-200 dark:bg-white/10" />
-        <input type="range" min={6} max={80} value={eraserSize} onChange={(e) => set({ eraserSize: +e.target.value })} className="w-24 accent-brand-600" title="Eraser size" />
-      </div>
-    );
+  if (tool === 'eraser') return <EraserPanel className={panel} />;
   if (tool === 'sticky')
     return (
       <div className={panel}>
@@ -186,8 +215,39 @@ function StylePanel() {
         <Swatch key={c} color={c} active={c === s.color} onClick={() => setStyle(key, { color: c })} />
       ))}
       <label className="relative h-6 w-6 cursor-pointer overflow-hidden rounded-full border border-slate-300" title="Custom colour" style={{ background: 'conic-gradient(red, yellow, lime, cyan, blue, magenta, red)' }}>
-        <input type="color" value={s.color} onChange={(e) => setStyle(key, { color: e.target.value })} className="absolute inset-0 cursor-pointer opacity-0" />
+        <input
+          type="color"
+          value={s.color}
+          onChange={(e) => {
+            const c = e.target.value.toLowerCase();
+            setStyle(key, { color: c });
+            // remember it once the user stops dragging in the picker
+            clearTimeout(recentTimer.current);
+            recentTimer.current = window.setTimeout(() => {
+              if (colors.includes(c)) return;
+              set({ recentColors: [c, ...useBoard.getState().recentColors.filter((x) => x !== c)].slice(0, 6) });
+            }, 700);
+          }}
+          className="absolute inset-0 cursor-pointer opacity-0"
+        />
       </label>
+      {recent.filter((c) => !colors.includes(c)).length > 0 && (
+        <span className="flex items-center gap-1" data-testid="recent-colors" title="Recent custom colours">
+          {recent
+            .filter((c) => !colors.includes(c))
+            .map((c) => (
+              <button
+                key={c}
+                type="button"
+                title={`${c} (right-click to forget)`}
+                onClick={() => setStyle(key, { color: c })}
+                onContextMenu={(e) => (e.preventDefault(), set({ recentColors: recent.filter((x) => x !== c) }))}
+                className={cx('h-4 w-4 rounded-full border border-black/10 transition-transform hover:scale-125', c === s.color && 'ring-2 ring-brand-500 ring-offset-1 dark:ring-offset-[#1b1e25]')}
+                style={{ background: c }}
+              />
+            ))}
+        </span>
+      )}
       <span className="mx-1 h-5 w-px bg-slate-200 dark:bg-white/10" />
       {sizes.map((z) => (
         <button key={z} onClick={() => setStyle(key, { size: z })} title={`Size ${z}`} className={cx('flex h-7 w-7 items-center justify-center rounded-lg', s.size === z ? 'bg-brand-100 dark:bg-brand-500/25' : 'hover:bg-slate-100 dark:hover:bg-white/10')}>
@@ -268,6 +328,81 @@ function StylePanel() {
             <Swatch key={c} color={c} ring active={fill === c} onClick={() => set({ fill: c })} />
           ))}
         </>
+      )}
+    </div>
+  );
+}
+
+const ERASER_TARGETS: { id: EraserTarget; label: string; hint: string }[] = [
+  { id: 'all', label: 'Everything', hint: 'Ink, highlighter, shapes, text, notes and images' },
+  { id: 'ink', label: 'Ink', hint: 'Only pen and pencil strokes: highlighting underneath is kept' },
+  { id: 'highlighter', label: 'Highlighter', hint: 'Only highlighter strokes: your writing is kept' },
+];
+const ERASER_SIZES = [8, 16, 32, 56];
+
+function EraserPanel({ className }: { className: string }) {
+  const mode = useBoard((s) => s.eraserMode);
+  const size = useBoard((s) => s.eraserSize);
+  const target = useBoard((s) => s.eraserTarget);
+  const set = useBoard((s) => s.set);
+  const [confirm, setConfirm] = useState<number | null>(null);
+  useEffect(() => {
+    if (confirm === null) return;
+    const t = setTimeout(() => setConfirm(null), 5000);
+    return () => clearTimeout(t);
+  }, [confirm]);
+  useEffect(() => setConfirm(null), [target]);
+  const seg = (on: boolean) => cx('rounded-lg px-2.5 py-1 text-[12px]', on ? 'bg-brand-100 text-brand-700 dark:bg-brand-500/25 dark:text-brand-100' : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-white/10');
+  const div = <span className="mx-1 h-5 w-px bg-slate-200 dark:bg-white/10" />;
+  const where = viewedPage() ? 'page' : 'board';
+  const what = target === 'all' ? '' : target === 'ink' ? ' ink' : ' highlighting';
+
+  return (
+    <div className={className} data-testid="eraser-panel">
+      {(['stroke', 'point'] as const).map((m) => (
+        <button key={m} onClick={() => set({ eraserMode: m })} className={seg(mode === m)} title={m === 'stroke' ? 'Touching a stroke removes all of it' : 'Rub out only the part you touch, like a real eraser'}>
+          {m === 'stroke' ? 'Whole strokes' : 'Parts'}
+        </button>
+      ))}
+      {div}
+      <span className="text-[11px] text-slate-400">Erase</span>
+      {ERASER_TARGETS.map((t) => (
+        <button key={t.id} data-testid={`eraser-target-${t.id}`} onClick={() => set({ eraserTarget: t.id })} title={t.hint} className={seg(target === t.id)}>
+          {t.label}
+        </button>
+      ))}
+      {div}
+      {ERASER_SIZES.map((z) => (
+        <button key={z} onClick={() => set({ eraserSize: z })} title={`Size ${z} (, and . change it)`} className={cx('flex h-7 w-7 items-center justify-center rounded-lg', size === z ? 'bg-brand-100 dark:bg-brand-500/25' : 'hover:bg-slate-100 dark:hover:bg-white/10')}>
+          <span className="rounded-full border-2 border-slate-500 dark:border-slate-300" style={{ width: 4 + z / 3.5, height: 4 + z / 3.5 }} />
+        </button>
+      ))}
+      <input type="range" min={6} max={80} value={size} onChange={(e) => set({ eraserSize: +e.target.value })} className="w-20 accent-brand-600" title="Eraser size" />
+      <span className="w-5 text-[11px] tabular-nums text-slate-500">{size}</span>
+      {div}
+      {confirm === null ? (
+        <button
+          data-testid="eraser-clear"
+          onClick={() => setConfirm(clearableElements(target).length)}
+          title={`Remove all${what} on this ${where} (Ctrl+Z brings it back)`}
+          className="flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-500/10"
+        >
+          <Trash2 size={14} /> Clear {where}
+        </button>
+      ) : confirm === 0 ? (
+        <span className="px-1 text-[12px] text-slate-500">Nothing{what} to clear here</span>
+      ) : (
+        <span className="flex items-center gap-1 text-[12px]">
+          <span className="text-slate-600 dark:text-slate-300">
+            Remove {confirm}{what} item{confirm > 1 ? 's' : ''}?
+          </span>
+          <button data-testid="eraser-clear-confirm" onClick={() => (clearWithEraser(target), setConfirm(null))} className="rounded-lg bg-red-600 px-2 py-1 text-white hover:bg-red-700">
+            Clear
+          </button>
+          <button onClick={() => setConfirm(null)} className="rounded-lg px-2 py-1 text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-white/10">
+            Cancel
+          </button>
+        </span>
       )}
     </div>
   );

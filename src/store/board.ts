@@ -25,6 +25,8 @@ export interface LaserPrefs {
   color: string;
 }
 
+export type EraserTarget = 'all' | 'ink' | 'highlighter';
+
 export const PALETTE = ['#111827', '#ef4444', '#f97316', '#eab308', '#22c55e', '#06b6d4', '#3b82f6', '#8b5cf6', '#ec4899', '#ffffff'];
 export const HIGHLIGHTS = ['#fde047', '#86efac', '#93c5fd', '#f9a8d4', '#fdba74'];
 export const STICKY_COLORS = ['#fef08a', '#bbf7d0', '#bfdbfe', '#fbcfe8', '#fed7aa', '#e9d5ff'];
@@ -60,6 +62,12 @@ interface BoardState {
   stickyColor: string;
   eraserMode: EraserMode;
   eraserSize: number;
+  /** What the eraser removes: everything, only pen/pencil ink, or only highlighter. */
+  eraserTarget: EraserTarget;
+  /** Toolbar collapsed to a small pill. */
+  toolbarMin: boolean;
+  /** Custom colours picked recently (newest first). */
+  recentColors: string[];
   /** Canvas background of the open board (synced on the board record). */
   bg: BgSettings;
   bgCustom: boolean; // true once the user customised it (then it's honoured in dark theme too)
@@ -156,6 +164,9 @@ export const useBoard = create<BoardState>((set, get) => ({
   stickyColor: STICKY_COLORS[0],
   eraserMode: savedPrefs.eraserMode ?? 'stroke',
   eraserSize: savedPrefs.eraserSize ?? 16,
+  eraserTarget: savedPrefs.eraserTarget ?? 'all',
+  toolbarMin: savedPrefs.toolbarMin ?? false,
+  recentColors: Array.isArray(savedPrefs.recentColors) ? savedPrefs.recentColors.slice(0, 6) : [],
   bg: { kind: 'dots' },
   bgCustom: false,
   prevTool: 'select',
@@ -357,7 +368,7 @@ function saveCamDebounced(id: string, c: Camera) {
 
 function persistPrefs() {
   const s = useBoard.getState();
-  localStorage.setItem('ink.prefs', JSON.stringify({ styles: s.styles, eraserMode: s.eraserMode, eraserSize: s.eraserSize, straightHighlight: s.straightHighlight, showPages: s.showPages, cursor: s.cursor, stylus: s.stylus, pen: s.pen, laser: s.laser }));
+  localStorage.setItem('ink.prefs', JSON.stringify({ styles: s.styles, eraserMode: s.eraserMode, eraserSize: s.eraserSize, eraserTarget: s.eraserTarget, toolbarMin: s.toolbarMin, recentColors: s.recentColors, straightHighlight: s.straightHighlight, showPages: s.showPages, cursor: s.cursor, stylus: s.stylus, pen: s.pen, laser: s.laser }));
 }
 
 // Flush immediately when the tab is hidden / closed so a refresh never loses strokes.
