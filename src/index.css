@@ -6,6 +6,7 @@ html,
 body,
 #root {
   height: 100%;
+  height: 100dvh; /* visible viewport: excludes mobile/tablet browser toolbars */
   margin: 0;
   overflow: hidden;
   overscroll-behavior: none;

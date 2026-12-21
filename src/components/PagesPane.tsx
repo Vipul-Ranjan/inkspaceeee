@@ -80,7 +80,7 @@ export function PagesPane() {
 
   return (
     <aside data-overlay data-testid="pages-pane" className="flex h-full w-[184px] shrink-0 flex-col border-r border-slate-200 bg-white/95 dark:border-white/10 dark:bg-[#15171c]">
-      <div className="flex h-11 items-center gap-1 border-b border-slate-100 px-2 dark:border-white/10">
+      <div className="flex h-11 shrink-0 items-center gap-1 border-b border-slate-100 px-2 dark:border-white/10">
         <span className="flex-1 pl-1 text-[13px] font-semibold text-slate-700 dark:text-slate-200">
           Pages <span className="font-normal text-slate-400">{pages.length || ''}</span>
         </span>
@@ -123,7 +123,7 @@ export function PagesPane() {
       </div>
 
       {pages.length > 0 && (
-        <div className="flex items-center justify-between border-b border-slate-100 px-1 py-1 dark:border-white/10" data-testid="page-nav">
+        <div className="flex shrink-0 items-center justify-between border-b border-slate-100 px-1 py-1 dark:border-white/10" data-testid="page-nav">
           <IconButton title="First page (Home)" className="!h-7 !w-7" disabled={curIndex <= 0} onClick={() => go(0)}>
             <ChevronFirst size={16} />
           </IconButton>
@@ -142,7 +142,7 @@ export function PagesPane() {
         </div>
       )}
 
-      <div ref={listRef} className="flex-1 overflow-y-auto px-2 py-2" onDragOver={(e) => e.preventDefault()}>
+      <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto px-2 py-2" onDragOver={(e) => e.preventDefault()}>
         {!pages.length && (
           <div className="space-y-2 px-1 pt-6 text-center text-[12px] text-slate-500">
             <p>This board is an open canvas. Add pages to use it like a notebook.</p>
@@ -240,7 +240,7 @@ export function PagesPane() {
       </div>
 
       {(pages.length > 0 || missing.length > 0) && (
-        <div className="space-y-1 border-t border-slate-100 p-2 dark:border-white/10">
+        <div className="shrink-0 space-y-1 border-t border-slate-100 p-2 dark:border-white/10">
           {missing.map((d) => (
             <button key={d.pdfAssetId} onClick={() => restorePdfPages(d.pdfAssetId)} className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1 text-left text-[11px] text-amber-700 hover:bg-amber-50 dark:text-amber-300 dark:hover:bg-amber-500/10">
               <RotateCcw size={13} /> Restore {d.missing.length} deleted page{d.missing.length > 1 ? 's' : ''} of “{d.title.slice(0, 18)}”
