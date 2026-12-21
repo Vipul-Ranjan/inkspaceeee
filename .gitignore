@@ -4,3 +4,10 @@ dist-fake
 .env.local
 *.log
 tests/out
+
+# local scratch: saved diffs, backups and manual test exports
+*.patch
+*.before-security-fix
+pages-change.txt
+safety-check.txt
+tests/pdf-copy*.pdf
