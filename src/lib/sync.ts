@@ -103,6 +103,20 @@ async function refreshPending() {
 }
 
 // ---------- pull ----------
+/**
+ * Upload time (`su`) of a record, in ms. Normally a Firestore Timestamp, but a record can also hold a
+ * plain number or a {seconds, nanoseconds} map (older writes, copies). Never throws, so one odd record
+ * can't stop the rest from loading.
+ */
+function suMillis(v: unknown): number {
+  if (!v) return 0;
+  if (typeof (v as Timestamp).toMillis === 'function') return (v as Timestamp).toMillis();
+  if (typeof v === 'number') return v;
+  const s = (v as { seconds?: unknown }).seconds;
+  if (typeof s === 'number') return s * 1000 + Math.floor((((v as { nanoseconds?: number }).nanoseconds) ?? 0) / 1e6);
+  return 0;
+}
+
 function sinceKey(kind: string) {
   return `since:${useSync.getState().user?.uid}:${kind}`;
 }
@@ -121,7 +135,7 @@ function watchNodes(uid: string) {
         for (const ch of snap.docChanges()) {
           if (ch.doc.metadata.hasPendingWrites) continue;
           const d = ch.doc.data();
-          const su = (d.su as Timestamp | null)?.toMillis() ?? 0;
+          const su = suMillis(d.su);
           if (su > max) max = su;
           const { su: _su, ...n } = d;
           incoming.push(n as WorkspaceNode);
@@ -155,7 +169,7 @@ function watchBoard(boardId: string | null) {
         for (const ch of snap.docChanges()) {
           if (ch.doc.metadata.hasPendingWrites) continue;
           const d = ch.doc.data();
-          const su = (d.su as Timestamp | null)?.toMillis() ?? 0;
+          const su = suMillis(d.su);
           if (su > max) max = su;
           const { su: _su, ...e } = d;
           incoming.push(e as CanvasElement);
