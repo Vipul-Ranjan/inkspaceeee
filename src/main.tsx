@@ -2,6 +2,7 @@ import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';
 import './index.css';
+import './lib/install'; // catch the browser's install prompt before the app finishes loading
 import { useWorkspace } from './store/workspace';
 import { startSync, useSync } from './lib/sync';
 import { installClipboard } from './lib/clipboard';

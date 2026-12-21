@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
-  AlertTriangle, Check, ChevronRight, Cloud, CloudOff, Download, FileDown, FileImage, FileText, HardDrive, History, Keyboard, Loader2, LogIn, LogOut, Moon, MoreVertical, PanelLeftOpen, RefreshCw, Settings, Sun, Upload,
+  AlertTriangle, AppWindow, Check, ChevronRight, Cloud, CloudOff, Download, FileDown, FileImage, FileText, HardDrive, History, Keyboard, Loader2, LogIn, LogOut, Moon, MoreVertical, PanelLeftOpen, RefreshCw, Settings, Sun, Upload,
 } from 'lucide-react';
 import { useBoard } from '../store/board';
 import { pathOf, useWorkspace } from '../store/workspace';
@@ -12,6 +12,7 @@ import { pickFiles } from '../lib/insert';
 import { listSnapshots, addSnapshot, type Snapshot } from '../lib/db';
 import { exportPagesPdf } from '../lib/pages';
 import { PenSettings } from './PenSettings';
+import { installPlatform, promptInstall, useInstall } from '../lib/install';
 import { toast } from '../lib/toast';
 
 export function TopBar() {
@@ -20,7 +21,12 @@ export function TopBar() {
   const sidebarOpen = useWorkspace((s) => s.sidebarOpen);
   const theme = useWorkspace((s) => s.theme);
   const pageCount = useBoard((s) => Object.values(s.elements).filter((e) => e.type === 'page' || e.type === 'pdfpage').length);
-  const [dialog, setDialog] = useState<null | 'history' | 'settings' | 'shortcuts' | 'sync'>(null);
+  const [dialog, setDialog] = useState<null | 'history' | 'settings' | 'shortcuts' | 'sync' | 'install'>(null);
+  const canPrompt = useInstall((s) => s.canPrompt);
+  const installed = useInstall((s) => s.installed);
+  const install = async () => {
+    if (!(await promptInstall())) setDialog('install');
+  };
   const path = pathOf(nodes, current);
   useEffect(() => {
     const h = () => setDialog('shortcuts');
@@ -50,6 +56,11 @@ export function TopBar() {
 
       <div data-overlay className="pointer-events-auto flex items-center gap-0.5 rounded-xl border border-slate-200 bg-white/95 px-1 py-1 shadow-float dark:border-white/10 dark:bg-[#1b1e25]/95">
         <SyncChip onClick={() => setDialog('sync')} />
+        {canPrompt && !installed && (
+          <IconButton title="Install Inkspace as an app" onClick={install} testid="install-app">
+            <AppWindow size={18} />
+          </IconButton>
+        )}
         <Menu
           align="right"
           trigger={(open) => (
@@ -84,7 +95,7 @@ export function TopBar() {
         <Menu
           align="right"
           trigger={(open) => (
-            <IconButton title="More" onClick={open}>
+            <IconButton title="More" onClick={open} testid="more-menu">
               <MoreVertical size={18} />
             </IconButton>
           )}
@@ -93,6 +104,11 @@ export function TopBar() {
             <>
               <MenuItem icon={<Settings size={14} />} onClick={() => (close(), setDialog('settings'))}>Pen, stylus & cursor</MenuItem>
               <MenuItem icon={<Keyboard size={14} />} onClick={() => (close(), setDialog('shortcuts'))} hint="?">Keyboard shortcuts</MenuItem>
+              {!installed && (
+                <MenuItem icon={<AppWindow size={14} />} onClick={() => (close(), install())}>
+                  <span data-testid="menu-install">Install app…</span>
+                </MenuItem>
+              )}
               <MenuItem icon={<RefreshCw size={14} />} onClick={() => {
                 close();
                 const st = useBoard.getState();
@@ -106,7 +122,49 @@ export function TopBar() {
       {dialog === 'settings' && <PenSettings onClose={() => setDialog(null)} />}
       {dialog === 'shortcuts' && <ShortcutsDialog onClose={() => setDialog(null)} />}
       {dialog === 'sync' && <SyncDialog onClose={() => setDialog(null)} />}
+      {dialog === 'install' && <InstallDialog onClose={() => setDialog(null)} />}
     </header>
+  );
+}
+
+function InstallDialog({ onClose }: { onClose: () => void }) {
+  const platform = installPlatform();
+  const steps =
+    platform === 'ios'
+      ? [
+          'Open Inkspace in Safari (other iPhone/iPad browsers cannot install apps).',
+          'Tap the Share button (the square with an arrow pointing up).',
+          'Scroll down and tap “Add to Home Screen”, then “Add”.',
+        ]
+      : platform === 'android'
+        ? [
+            'Open Inkspace in Chrome (or Samsung Internet / Edge).',
+            'Tap the ⋮ menu at the top right.',
+            'Tap “Install app” or “Add to Home screen”, then “Install”.',
+            'If neither is in the menu, reload the page once and try again.',
+          ]
+        : [
+            'Open Inkspace in Chrome or Edge.',
+            'Click the install icon at the right end of the address bar (a monitor with a down arrow), or open the ⋮ menu → “Cast, save and share” → “Install page as app”.',
+            'Click “Install”. Inkspace then gets its own window and taskbar icon.',
+          ];
+  return (
+    <Modal title="Install Inkspace" onClose={onClose}>
+      <p className="text-[13px] text-slate-600 dark:text-slate-300">Installed, Inkspace opens in its own window, works offline and gets an icon on your {platform === 'desktop' ? 'taskbar' : 'home screen'}.</p>
+      <ol className="mt-3 list-decimal space-y-1.5 pl-5 text-[13px] text-slate-700 dark:text-slate-200" data-testid="install-steps">
+        {steps.map((s) => (
+          <li key={s}>{s}</li>
+        ))}
+      </ol>
+      {location.protocol !== 'https:' && location.hostname !== 'localhost' && (
+        <p className="mt-3 rounded-lg bg-amber-50 px-3 py-2 text-[12px] text-amber-800 dark:bg-amber-500/10 dark:text-amber-200">
+          This page is open over plain http, so browsers will not install it. Use the https address of your Inkspace site instead.
+        </p>
+      )}
+      <div className="mt-5 flex justify-end">
+        <Button onClick={onClose}>Close</Button>
+      </div>
+    </Modal>
   );
 }
 
