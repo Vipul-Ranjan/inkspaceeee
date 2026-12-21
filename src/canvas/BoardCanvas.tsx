@@ -280,7 +280,7 @@ export function BoardCanvas() {
             kind: tool,
             points: [w.x, w.y, p0],
             color: s.color,
-            size: s.size,
+            size: inkSize(tool, s.size, st.camera.scale),
             opacity: inkOpacity(tool, variant as InkVariant | undefined),
             pressure: isPen,
             variant,
@@ -356,7 +356,7 @@ export function BoardCanvas() {
           useLive.getState().set({ cursor: { x: w.x, y: w.y, r: st.eraserSize / 2 / st.camera.scale } });
         } else if (cursorFor(st, e.pointerType) === 'circle' && st.cursor.brushCircle && (st.tool === 'pen' || st.tool === 'pencil' || st.tool === 'highlighter')) {
           const w = toWorld(sx, sy);
-          useLive.getState().set({ cursor: { x: w.x, y: w.y, r: Math.max(1.5, st.styles[st.tool].size / 2), brush: true, color: st.cursor.color } });
+          useLive.getState().set({ cursor: { x: w.x, y: w.y, r: Math.max(1.5 / st.camera.scale, inkSize(st.tool, st.styles[st.tool].size, st.camera.scale) / 2), brush: true, color: st.cursor.color } });
         } else if (useLive.getState().cursor) useLive.getState().set({ cursor: null });
       }
 
@@ -1039,6 +1039,16 @@ export function cursorFor(st: { cursor: { style: string; stylusStyle: string } }
 
 const svgCursor = (svg: string, hot: number, fallback: string) =>
   `url("data:image/svg+xml,${encodeURIComponent(svg)}") ${hot} ${hot}, ${fallback}`;
+
+/**
+ * Width of a new stroke in board units. Pen and pencil keep the chosen width on screen at any zoom (write
+ * zoomed in → finer lines on the page). The highlighter keeps its width on the page, so it still covers a
+ * line of text whatever the zoom.
+ */
+export function inkSize(tool: Tool, size: number, scale: number) {
+  if (tool !== 'pen' && tool !== 'pencil') return size;
+  return Math.round((size / scale) * 1000) / 1000;
+}
 
 /** Build a CSS cursor (SVG data URI) for a style, size and colour. */
 export function cursorCss(style: string, p: { size: number; color: string }, brushCircle = false) {

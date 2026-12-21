@@ -13,6 +13,8 @@ export const uid = () =>
   (crypto.randomUUID?.() ?? Math.random().toString(36).slice(2) + Date.now().toString(36)).replace(/-/g, '').slice(0, 20);
 
 // ---------- freehand ----------
+/** Strokes thinner than this are shaped at a scaled-up size (see strokePath). */
+const NORMAL_SIZE = 4;
 export function strokeOptions(kind: StrokeKind, size: number, realPressure: boolean) {
   switch (kind) {
     case 'highlighter':
@@ -50,8 +52,17 @@ export function strokePath(el: Pick<StrokeElement, 'id' | 'updatedAt' | 'points'
   let p: Path2D;
   if (variant === 'calligraphy') p = calligraphyPath(el.points, el.size);
   else {
-    const opts = variantOptions(variant, el.size, el.pressure) ?? strokeOptions(el.kind, el.size, el.pressure);
-    p = new Path2D(outlineToSvg(getStroke(flatToTriples(el.points), { ...opts, last: !live })));
+    // perfect-freehand has fixed distance thresholds (it leaves the last 3 units of a live stroke undetailed),
+    // which make thin strokes – the ones written while zoomed in – trail behind the pen. Shape those at a
+    // normalised scale, so writing at 4x zoom behaves exactly like writing at 1x.
+    const k = el.size > 0 && el.size < NORMAL_SIZE ? NORMAL_SIZE / el.size : 1;
+    const size = el.size * k;
+    const opts = variantOptions(variant, size, el.pressure) ?? strokeOptions(el.kind, size, el.pressure);
+    const pts = flatToTriples(el.points);
+    if (k !== 1) for (const q of pts) (q[0] *= k), (q[1] *= k);
+    const outline = getStroke(pts, { ...opts, last: !live });
+    if (k !== 1) for (const q of outline) (q[0] /= k), (q[1] /= k);
+    p = new Path2D(outlineToSvg(outline));
   }
   if (!live) {
     if (pathCache.size > 5000) pathCache.clear();
