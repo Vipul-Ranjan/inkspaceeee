@@ -17,10 +17,12 @@ export function viewedPage(): AnyPage | null {
   return currentPage(orderedPages(st.elements), st.camera, cnv?.clientWidth ?? 800, cnv?.clientHeight ?? 600);
 }
 
-/** Elements the eraser filter would clear from the viewed page (or the whole board without pages). */
-export function clearableElements(target: EraserTarget) {
+export type ClearScope = 'page' | 'board';
+
+/** Elements the eraser filter would clear from the viewed page, or from the whole board (also used without pages). */
+export function clearableElements(target: EraserTarget, scope: ClearScope = 'page') {
   const st = useBoard.getState();
-  const page = viewedPage();
+  const page = scope === 'page' ? viewedPage() : null;
   const out: CanvasElement[] = [];
   for (const e of Object.values(st.elements)) {
     if (isPage(e) || e.locked || !erasable(e, target)) continue;
@@ -39,8 +41,8 @@ function onPage(e: CanvasElement, p: AnyPage) {
 }
 
 /** Remove what clearableElements() finds, as one undoable step. Returns how many were removed. */
-export function clearWithEraser(target: EraserTarget) {
-  const els = clearableElements(target);
+export function clearWithEraser(target: EraserTarget, scope: ClearScope = 'page') {
+  const els = clearableElements(target, scope);
   if (els.length) useBoard.getState().remove(els.map((e) => e.id));
   return els.length;
 }

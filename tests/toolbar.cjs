@@ -70,14 +70,61 @@ const check = (name, ok, extra = '') => {
 
   // --- Clear board (no pages) with "Ink" filter, then undo ---
   await page.click('[data-testid="eraser-target-ink"]');
-  await page.click('[data-testid="eraser-clear"]');
-  check('clear asks for confirmation', (await page.getByText('Remove 1 ink item?').count()) === 1);
+  check('without pages only "Clear board" is offered', (await page.locator('[data-testid="eraser-clear"]').count()) === 0);
+  await page.click('[data-testid="eraser-clear-board"]');
+  check('clear asks for confirmation', (await page.getByText('Remove 1 ink item from the whole board?').count()) === 1);
   await page.click('[data-testid="eraser-clear-confirm"]');
   await page.waitForTimeout(100);
   check('Clear with "Ink" removes only the pen stroke', JSON.stringify(await kinds()) === '["highlighter"]', JSON.stringify(await kinds()));
   await page.keyboard.press('Control+z');
   await page.waitForTimeout(100);
   check('Ctrl+Z restores the cleared ink', JSON.stringify(await kinds()) === '["highlighter","pen"]', JSON.stringify(await kinds()));
+
+  // --- with pages: "Clear page" only clears the page in view, "Clear board" clears everything ---
+  if (!(await page.locator('[data-testid="pages-pane"]').count())) await page.click('[data-testid="toggle-pages"]');
+  for (let i = 0; i < 2; i++) {
+    await page.click('[data-testid="add-page"]');
+    await page.getByText('Blank page', { exact: true }).click();
+    await page.waitForTimeout(200);
+  }
+  const strokeCount = () => S(() => Object.values(__inkspace.board.getState().elements).filter((e) => e.type === 'stroke').length);
+  // put a copy of the pen stroke in the middle of each page
+  await S(() => {
+    const b = __inkspace.board.getState();
+    const pages = Object.values(b.elements).filter((e) => e.type === 'page');
+    const pen = Object.values(b.elements).find((e) => e.type === 'stroke' && e.kind === 'pen');
+    // the strokes drawn earlier go off the pages (left of them), one copy goes on each page
+    const strokes = Object.values(b.elements).filter((e) => e.type === 'stroke');
+    const left = Math.min(...pages.map((p) => p.x)) - 3000;
+    b.commit([
+      ...strokes.map((e, i) => ({ ...e, x: left, y: i * 200, pageId: undefined })),
+      ...pages.map((p, i) => ({ ...pen, id: 'onpage' + i, x: p.x + p.width / 2 - 100, y: p.y + p.height / 2, pageId: undefined })),
+    ]);
+    const p0 = pages.sort((a, c) => a.y - c.y || a.x - c.x)[0];
+    const cnv = document.querySelector('[data-testid="canvas"]');
+    b.setCamera({ scale: 0.5, x: cnv.clientWidth / 2 - (p0.x + p0.width / 2) * 0.5, y: cnv.clientHeight / 2 - (p0.y + p0.height / 2) * 0.5 });
+  });
+  await page.waitForTimeout(200);
+  const before = await strokeCount();
+  await page.click('[data-testid="tool-eraser"]');
+  await page.click('[data-testid="eraser-target-all"]');
+  check('with pages both "Clear page" and "Clear board" are offered', (await page.locator('[data-testid="eraser-clear"]').count()) === 1 && (await page.locator('[data-testid="eraser-clear-board"]').count()) === 1);
+  await page.click('[data-testid="eraser-clear"]');
+  check('"Clear page" confirmation names the page', (await page.getByText('Remove 1 item from this page?').count()) === 1);
+  await page.click('[data-testid="eraser-clear-confirm"]');
+  await page.waitForTimeout(100);
+  check('"Clear page" removes only the stroke on the page in view', (await strokeCount()) === before - 1, `${before} → ${await strokeCount()}`);
+  await page.keyboard.press('Control+z');
+  await page.waitForTimeout(100);
+  await page.click('[data-testid="eraser-clear-board"]');
+  check('"Clear board" confirmation counts everything', (await page.getByText(`Remove ${before} items from the whole board?`).count()) === 1);
+  await page.click('[data-testid="eraser-clear-confirm"]');
+  await page.waitForTimeout(100);
+  check('"Clear board" removes every stroke on every page and off-page', (await strokeCount()) === 0, `${before} → ${await strokeCount()}`);
+  check('pages themselves are kept', (await S(() => Object.values(__inkspace.board.getState().elements).filter((e) => e.type === 'page').length)) >= 2);
+  await page.keyboard.press('Control+z');
+  await page.waitForTimeout(100);
+  check('Ctrl+Z brings the whole board back', (await strokeCount()) === before);
 
   // --- recent custom colours ---
   await page.click('[data-testid="tool-pen"]');

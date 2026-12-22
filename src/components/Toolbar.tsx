@@ -3,7 +3,7 @@ import {
   ArrowUpRight, ChevronDown, ChevronsDown, ChevronsUp, Trash2, Waves, Circle, Diamond, Eraser, FileUp, Grid3x3, Hand, Highlighter, ImagePlus, Lasso, Minus, MousePointer2, Pen, Pencil, Redo2, Ruler, Square, StickyNote, Type, Undo2, Zap, BookOpen,
 } from 'lucide-react';
 import { HIGHLIGHTS, PALETTE, STICKY_COLORS, useBoard, type EraserTarget } from '../store/board';
-import { clearWithEraser, clearableElements, viewedPage } from '../lib/erase';
+import { clearWithEraser, clearableElements, viewedPage, type ClearScope } from '../lib/erase';
 import type { Tool } from '../types';
 import { IconButton, Menu, cx } from './ui';
 import { insertImageFiles, pickFiles } from '../lib/insert';
@@ -345,7 +345,7 @@ function EraserPanel({ className }: { className: string }) {
   const size = useBoard((s) => s.eraserSize);
   const target = useBoard((s) => s.eraserTarget);
   const set = useBoard((s) => s.set);
-  const [confirm, setConfirm] = useState<number | null>(null);
+  const [confirm, setConfirm] = useState<{ scope: ClearScope; count: number } | null>(null);
   useEffect(() => {
     if (confirm === null) return;
     const t = setTimeout(() => setConfirm(null), 5000);
@@ -354,8 +354,19 @@ function EraserPanel({ className }: { className: string }) {
   useEffect(() => setConfirm(null), [target]);
   const seg = (on: boolean) => cx('rounded-lg px-2.5 py-1 text-[12px]', on ? 'bg-brand-100 text-brand-700 dark:bg-brand-500/25 dark:text-brand-100' : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-white/10');
   const div = <span className="mx-1 h-5 w-px bg-slate-200 dark:bg-white/10" />;
-  const where = viewedPage() ? 'page' : 'board';
+  const hasPages = !!viewedPage();
   const what = target === 'all' ? '' : target === 'ink' ? ' ink' : ' highlighting';
+  const clearBtn = (scope: ClearScope) => (
+    <button
+      key={scope}
+      data-testid={scope === 'page' ? 'eraser-clear' : 'eraser-clear-board'}
+      onClick={() => setConfirm({ scope, count: clearableElements(target, scope).length })}
+      title={scope === 'page' ? `Remove all${what} on this page (Ctrl+Z brings it back)` : `Remove all${what} on every page and the whole board (Ctrl+Z brings it back)`}
+      className="flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-500/10"
+    >
+      <Trash2 size={14} /> Clear {scope}
+    </button>
+  );
 
   return (
     <div className={className} data-testid="eraser-panel">
@@ -381,22 +392,15 @@ function EraserPanel({ className }: { className: string }) {
       <span className="w-5 text-[11px] tabular-nums text-slate-500">{size}</span>
       {div}
       {confirm === null ? (
-        <button
-          data-testid="eraser-clear"
-          onClick={() => setConfirm(clearableElements(target).length)}
-          title={`Remove all${what} on this ${where} (Ctrl+Z brings it back)`}
-          className="flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-500/10"
-        >
-          <Trash2 size={14} /> Clear {where}
-        </button>
-      ) : confirm === 0 ? (
-        <span className="px-1 text-[12px] text-slate-500">Nothing{what} to clear here</span>
+        hasPages ? [clearBtn('page'), clearBtn('board')] : clearBtn('board')
+      ) : confirm.count === 0 ? (
+        <span className="px-1 text-[12px] text-slate-500">Nothing{what} to clear {confirm.scope === 'page' ? 'on this page' : 'on the board'}</span>
       ) : (
         <span className="flex items-center gap-1 text-[12px]">
           <span className="text-slate-600 dark:text-slate-300">
-            Remove {confirm}{what} item{confirm > 1 ? 's' : ''}?
+            Remove {confirm.count}{what} item{confirm.count > 1 ? 's' : ''} {confirm.scope === 'page' ? 'from this page' : 'from the whole board'}?
           </span>
-          <button data-testid="eraser-clear-confirm" onClick={() => (clearWithEraser(target), setConfirm(null))} className="rounded-lg bg-red-600 px-2 py-1 text-white hover:bg-red-700">
+          <button data-testid="eraser-clear-confirm" onClick={() => (clearWithEraser(target, confirm.scope), setConfirm(null))} className="rounded-lg bg-red-600 px-2 py-1 text-white hover:bg-red-700">
             Clear
           </button>
           <button onClick={() => setConfirm(null)} className="rounded-lg px-2 py-1 text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-white/10">
