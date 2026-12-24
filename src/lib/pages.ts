@@ -5,6 +5,8 @@ import { elementBounds, intersects, uid } from './geometry';
 import { canvasToBlob, renderElements } from './render2d';
 import { loadAssetBlob, loadImage } from './assets';
 import { useToasts } from './toast';
+import { ensureDriveAccess, fb, getDriveToken } from './firebase';
+import { DriveAuthError, uploadExportToDrive } from './drive';
 import { download } from './pdf';
 import { viewportCenter } from './insert';
 import { pdfPageImage, pdfThumbnail, pdfDoc } from './pdfRender';
@@ -406,6 +408,19 @@ export async function exportPagesPdf(to: 'download' | 'drive' = 'download') {
   const st = useBoard.getState();
   const pages = orderedPages(st.elements);
   if (!pages.length) return useToasts.getState().push('This board has no pages yet', 'info');
+  if (to === 'drive') {
+    if (!fb()?.auth.currentUser) return useToasts.getState().push('Sign in with Google first (top-right sync button)', 'error', 5000);
+    // The Drive key lasts an hour. Ask Google for a fresh one now, while we're still inside the click –
+    // after building the PDF the browser would block the Google window.
+    if (!getDriveToken()) {
+      try {
+        await ensureDriveAccess();
+        driveReconnectedLater();
+      } catch (e) {
+        return useToasts.getState().push('Couldn’t connect Google Drive: ' + (e as Error).message, 'error', 7000);
+      }
+    }
+  }
   const tid = useToasts.getState().push('Building PDF of pages…', 'progress');
   try {
     const { PDFDocument, PDFName, PDFString, StandardFonts, degrees, rgb } = await import('pdf-lib');
@@ -476,7 +491,6 @@ export async function exportPagesPdf(to: 'download' | 'drive' = 'download') {
     const blob = new Blob([(await out.save()) as Uint8Array<ArrayBuffer>], { type: 'application/pdf' });
     if (to === 'drive') {
       const { useSync } = await import('./sync');
-      const { uploadExportToDrive } = await import('./drive');
       const user = useSync.getState().user;
       if (!user) throw new Error('Sign in with Google first (top-right sync button)');
       useToasts.getState().update(tid, 'Saving a copy to Google Drive…');
@@ -491,8 +505,21 @@ export async function exportPagesPdf(to: 'download' | 'drive' = 'download') {
     }
   } catch (e) {
     console.error(e);
+    if (to === 'drive' && e instanceof DriveAuthError) {
+      // token was revoked/expired mid-way: offer a one-click reconnect that retries the upload
+      useToasts.getState().update(tid, 'Google Drive needs reconnecting.', 'error', 15000, {
+        label: 'Reconnect & save',
+        run: () => void exportPagesPdf('drive'),
+      });
+      return;
+    }
     useToasts.getState().update(tid, 'PDF export failed: ' + (e as Error).message, 'error', 6000);
   }
+}
+
+/** Tell background sync (lazy-loaded) that Drive works again so waiting images/PDFs upload. */
+function driveReconnectedLater() {
+  void import('./sync').then((m) => m.driveReconnected());
 }
 
 type PdfLib = typeof import('pdf-lib');

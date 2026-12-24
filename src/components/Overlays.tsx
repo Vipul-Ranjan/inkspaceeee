@@ -56,6 +56,18 @@ export function Toasts() {
         <div key={t.id} className={cx('pointer-events-auto flex max-w-md items-center gap-2 rounded-xl px-3.5 py-2.5 text-[13px] shadow-float', t.kind === 'error' ? 'bg-red-600 text-white' : 'bg-slate-900 text-white dark:bg-white dark:text-slate-900')}>
           {t.kind === 'progress' ? <Loader2 size={15} className="animate-spin" /> : t.kind === 'success' ? <CheckCircle2 size={15} /> : t.kind === 'error' ? <XCircle size={15} /> : <Info size={15} />}
           {t.text}
+          {t.action && (
+            <button
+              data-testid="toast-action"
+              className={cx('ml-1 shrink-0 rounded-lg px-2.5 py-1 font-medium', t.kind === 'error' ? 'bg-white text-red-700' : 'bg-brand-500 text-white')}
+              onClick={() => {
+                useToasts.getState().dismiss(t.id);
+                t.action!.run();
+              }}
+            >
+              {t.action.label}
+            </button>
+          )}
         </div>
       ))}
     </div>

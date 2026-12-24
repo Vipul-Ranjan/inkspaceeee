@@ -10,16 +10,25 @@ const current = (): User | null => {
   }
 };
 export function getAuth() {
-  return { fake: true };
+  return {
+    fake: true,
+    get currentUser() {
+      return current();
+    },
+  };
 }
 export class GoogleAuthProvider {
   addScope() {}
-  setCustomParameters() {}
+  setCustomParameters(p: Record<string, string>) {
+    (window as unknown as { __fakePopupParams?: unknown }).__fakePopupParams = p;
+  }
   static credentialFromResult() {
     return { accessToken: 'fake-drive-token' };
   }
 }
 export async function signInWithPopup() {
+  const w = window as unknown as { __fakePopups?: number };
+  w.__fakePopups = (w.__fakePopups ?? 0) + 1;
   const user: User = { uid: 'vivek-uid', email: 'vivek@example.com', displayName: 'Vivek', photoURL: null };
   localStorage.setItem(KEY, JSON.stringify(user));
   setTimeout(() => listeners.forEach((l) => l(user)), 0);

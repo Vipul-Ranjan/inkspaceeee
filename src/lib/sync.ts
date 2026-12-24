@@ -297,7 +297,13 @@ async function fetchRemoteAsset(id: string) {
   const snap = await getDoc(doc(f.db, userPath(user.uid), 'assets', id));
   if (!snap.exists()) return undefined;
   const d = snap.data();
-  const blob = await downloadFromDrive(d.driveFileId);
+  let blob: Blob;
+  try {
+    blob = await downloadFromDrive(d.driveFileId);
+  } catch (e) {
+    if (e instanceof DriveAuthError) useSync.setState({ needsDrive: true });
+    throw e;
+  }
   const rec = { id, mime: d.mime, name: d.name ?? undefined, size: blob.size, createdAt: d.createdAt, blob: new Blob([blob], { type: d.mime }), driveFileId: d.driveFileId };
   await putAsset(rec, false);
   return rec;

@@ -1,4 +1,4 @@
-import { getDriveToken } from './firebase';
+import { clearDriveToken, getDriveToken } from './firebase';
 import { getMeta, setMeta } from './db';
 
 /** Minimal Google Drive v3 client (REST, no SDK) for storing PDFs and images. */
@@ -6,14 +6,18 @@ const API = 'https://www.googleapis.com/drive/v3';
 const UPLOAD = 'https://www.googleapis.com/upload/drive/v3';
 
 export class DriveAuthError extends Error {}
+const EXPIRED = 'Google Drive access has expired';
 
 async function call(url: string, init: RequestInit = {}) {
   const token = getDriveToken();
-  if (!token) throw new DriveAuthError('Google Drive access expired – click "Reconnect Drive"');
+  if (!token) throw new DriveAuthError(EXPIRED);
   const res = await fetch(url, { ...init, headers: { ...(init.headers || {}), Authorization: `Bearer ${token}` } });
   if (res.status === 401 || res.status === 403) {
     const body = await res.text();
-    if (res.status === 401 || /insufficient|auth/i.test(body)) throw new DriveAuthError('Google Drive access expired – click "Reconnect Drive"');
+    if (res.status === 401 || /insufficient|auth/i.test(body)) {
+      clearDriveToken(); // revoked or expired early – don't keep reusing it
+      throw new DriveAuthError(EXPIRED);
+    }
     throw new Error('Drive error ' + res.status + ': ' + body.slice(0, 200));
   }
   if (!res.ok) throw new Error('Drive error ' + res.status + ': ' + (await res.text()).slice(0, 200));

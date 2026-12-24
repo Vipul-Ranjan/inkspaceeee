@@ -30,29 +30,38 @@ export function fb() {
 export const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
 
 const TOKEN_KEY = 'ink.driveToken';
+/**
+ * Google OAuth access tokens live ~1 hour and a browser app can't renew them silently. The token is kept in
+ * localStorage until it expires so it survives closing/reopening the tab or installed app within that hour.
+ * It is tied to the signed-in account and only grants drive.file (files this app created itself).
+ */
 export function getDriveToken(): string | null {
   try {
-    const t = JSON.parse(sessionStorage.getItem(TOKEN_KEY) || 'null');
-    if (t && t.exp > Date.now() + 60_000) return t.token;
+    sessionStorage.removeItem(TOKEN_KEY); // older builds kept it here
+    const t = JSON.parse(localStorage.getItem(TOKEN_KEY) || 'null');
+    const uid = auth?.currentUser?.uid;
+    if (t && t.exp > Date.now() + 60_000 && (!uid || !t.uid || t.uid === uid)) return t.token;
+    if (t) localStorage.removeItem(TOKEN_KEY);
   } catch {
     /* ignore */
   }
   return null;
 }
-function saveDriveToken(token: string) {
-  // Google OAuth access tokens live ~1 hour. Kept in sessionStorage only (cleared when the tab closes).
-  sessionStorage.setItem(TOKEN_KEY, JSON.stringify({ token, exp: Date.now() + 55 * 60_000 }));
+function saveDriveToken(token: string, uid: string) {
+  localStorage.setItem(TOKEN_KEY, JSON.stringify({ token, uid, exp: Date.now() + 55 * 60_000 }));
 }
 export function clearDriveToken() {
+  localStorage.removeItem(TOKEN_KEY);
   sessionStorage.removeItem(TOKEN_KEY);
 }
 
-export async function signIn(): Promise<User> {
+export async function signIn(hintEmail?: string): Promise<User> {
   const f = fb();
   if (!f) throw new Error('Firebase is not configured');
   const provider = new GoogleAuthProvider();
   provider.addScope(DRIVE_SCOPE);
-  provider.setCustomParameters({ prompt: 'select_account' });
+  // Reconnecting for the same account: hint it so Google can close the window by itself (consent already given).
+  provider.setCustomParameters(hintEmail ? { login_hint: hintEmail } : { prompt: 'select_account' });
   let res;
   try {
     res = await signInWithPopup(f.auth, provider);
@@ -64,7 +73,7 @@ export async function signIn(): Promise<User> {
     throw new Error(`This workspace is private to ${OWNER_EMAIL}.`);
   }
   const cred = GoogleAuthProvider.credentialFromResult(res);
-  if (cred?.accessToken) saveDriveToken(cred.accessToken);
+  if (cred?.accessToken) saveDriveToken(cred.accessToken, res.user.uid);
   return res.user;
 }
 
@@ -97,9 +106,21 @@ export function explainAuthError(e: unknown): string {
   }
 }
 
-/** Re-run the Google popup only to refresh the Drive access token (must be called from a click). */
+/**
+ * Re-run the Google popup only to refresh the Drive access token. Must be called directly from a click
+ * (before any other await), otherwise the browser blocks the popup.
+ */
 export async function reconnectDrive() {
-  return signIn();
+  const email = fb()?.auth.currentUser?.email ?? undefined;
+  const user = await signIn(email);
+  if (!getDriveToken()) throw new Error('Google did not grant Drive access – tick the Google Drive box in the Google window and try again.');
+  return user;
+}
+
+/** Make sure there is a Drive token, opening the Google window if needed. Call first thing in a click handler. */
+export async function ensureDriveAccess() {
+  if (getDriveToken()) return;
+  await reconnectDrive();
 }
 
 export async function signOut() {
