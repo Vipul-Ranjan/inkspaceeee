@@ -6,7 +6,7 @@ import { duplicateSelection } from './clipboard';
 import { resetZoom, zoomBy, zoomToFit } from '../components/Overlays';
 import { openShortcuts } from '../components/TopBar';
 import { currentPage, goToPage, orderedPages } from './pages';
-import { HIGHLIGHTS, PALETTE } from '../store/board';
+import { keyCombo } from './colorKeys';
 
 function pageStep(to: 'prev' | 'next' | 'first' | 'last') {
   const st = useBoard.getState();
@@ -45,6 +45,14 @@ export function useShortcuts() {
       if (mod && k === '-') return (e.preventDefault(), zoomBy(0.8));
       if (mod && k === '0') return (e.preventDefault(), resetZoom());
       if (mod && k === '\\') return (e.preventDefault(), useWorkspace.getState().setSidebar(!useWorkspace.getState().sidebarOpen));
+      // colour keys (customisable in Pen settings → Colour keys): they win over the built-in single-key shortcuts
+      const inkKey = st.tool === 'pencil' || st.tool === 'highlighter' ? st.tool : st.tool === 'text' ? 'text' : ['line', 'arrow', 'rect', 'ellipse', 'diamond'].includes(st.tool) ? 'shape' : 'pen';
+      const combo = keyCombo(e);
+      const bound = combo && st.colorKeys[inkKey === 'highlighter' ? 'highlighter' : 'ink'].find((c) => c.key === combo);
+      if (bound) {
+        e.preventDefault();
+        return st.setStyle(inkKey, { color: bound.color });
+      }
       if (mod) return;
 
       if (e.shiftKey && (e.code === 'Digit1')) return zoomToFit();
@@ -54,12 +62,6 @@ export function useShortcuts() {
       if (pageKeys[e.key] && pageStep(pageKeys[e.key])) return e.preventDefault();
       // quick tool / colour / size keys (handy for tablet express keys)
       if (k === 'q') return st.setTool(st.prevTool);
-      const inkKey = st.tool === 'pencil' || st.tool === 'highlighter' ? st.tool : st.tool === 'text' ? 'text' : ['line', 'arrow', 'rect', 'ellipse', 'diamond'].includes(st.tool) ? 'shape' : 'pen';
-      if (/^[1-9]$/.test(e.key) && !e.shiftKey) {
-        const pal = inkKey === 'highlighter' ? HIGHLIGHTS : PALETTE;
-        const c = pal[+e.key - 1];
-        if (c) return st.setStyle(inkKey, { color: c });
-      }
       if (e.key === ',' || e.key === '.') {
         if (st.tool === 'eraser') return st.set({ eraserSize: Math.max(6, Math.min(80, st.eraserSize + (e.key === '.' ? 4 : -4))) });
         const cur = st.styles[inkKey].size;

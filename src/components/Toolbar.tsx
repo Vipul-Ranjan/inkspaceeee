@@ -3,6 +3,7 @@ import {
   ArrowUpRight, ChevronDown, ChevronsDown, ChevronsUp, Trash2, Waves, Circle, Diamond, Eraser, FileUp, Grid3x3, Hand, Highlighter, ImagePlus, Lasso, Minus, MousePointer2, Pen, Pencil, Redo2, Ruler, Square, StickyNote, Type, Undo2, Zap, BookOpen,
 } from 'lucide-react';
 import { HIGHLIGHTS, PALETTE, STICKY_COLORS, useBoard, type EraserTarget } from '../store/board';
+import { keyFor } from '../lib/colorKeys';
 import { clearWithEraser, clearableElements, viewedPage, type ClearScope } from '../lib/erase';
 import type { Tool } from '../types';
 import { IconButton, Menu, cx } from './ui';
@@ -168,11 +169,11 @@ export function Toolbar() {
   );
 }
 
-function Swatch({ color, active, onClick, ring }: { color: string; active: boolean; onClick: () => void; ring?: boolean }) {
+function Swatch({ color, active, onClick, ring, hint }: { color: string; active: boolean; onClick: () => void; ring?: boolean; hint?: string }) {
   return (
     <button
       type="button"
-      title={color}
+      title={hint ? `${color} (key ${hint})` : color}
       onClick={onClick}
       className={cx('h-6 w-6 rounded-full border transition-transform hover:scale-110', active ? 'ring-2 ring-brand-500 ring-offset-2 dark:ring-offset-[#1b1e25]' : '', ring || color === '#ffffff' ? 'border-slate-300' : 'border-black/10')}
       style={{ background: color === 'transparent' ? 'repeating-conic-gradient(#e2e8f0 0 25%, #fff 0 50%) 50% / 8px 8px' : color }}
@@ -190,6 +191,7 @@ function StylePanel() {
   const straight = useBoard((s) => s.straightHighlight);
 
   const recent = useBoard((s) => s.recentColors);
+  const colorKeys = useBoard((s) => s.colorKeys);
   const recentTimer = useRef<number>();
   const key = inkKeyOf(tool);
 
@@ -212,7 +214,7 @@ function StylePanel() {
   return (
     <div className={panel} data-testid="style-panel">
       {colors.map((c) => (
-        <Swatch key={c} color={c} active={c === s.color} onClick={() => setStyle(key, { color: c })} />
+        <Swatch key={c} color={c} active={c === s.color} onClick={() => setStyle(key, { color: c })} hint={keyFor(colorKeys[key === 'highlighter' ? 'highlighter' : 'ink'], c)} />
       ))}
       <label className="relative h-6 w-6 cursor-pointer overflow-hidden rounded-full border border-slate-300" title="Custom colour" style={{ background: 'conic-gradient(red, yellow, lime, cyan, blue, magenta, red)' }}>
         <input

@@ -4,27 +4,29 @@ import { convertToClassicCoordinates, enableAnchoring, legacyPdfStats, switchLeg
 import { anchoringEnabled } from '../lib/anchors';
 import { Button } from './ui';
 import { toast } from '../lib/toast';
-import { Check, Circle, Crosshair, Dot, EyeOff, MousePointer2, X } from 'lucide-react';
+import { Check, Circle, Crosshair, Dot, EyeOff, MousePointer2, Plus, RotateCcw, Trash2, X } from 'lucide-react';
+import { BUILT_IN, defaultColorKeys, keyCombo, type ColorKey, type ColorKeys } from '../lib/colorKeys';
 import { PALETTE, useBoard } from '../store/board';
 import type { CursorStyle, FingerMode, StylusAction } from '../types';
 import { ACTION_LABELS, recordPen, shapePressure, useStylusCaps } from '../lib/stylus';
 import { cursorCss } from '../canvas/BoardCanvas';
 import { Modal, cx } from './ui';
 
-type Tab = 'pen' | 'stylus' | 'cursor' | 'storage';
+type Tab = 'pen' | 'colours' | 'stylus' | 'cursor' | 'storage';
 
 export function PenSettings({ onClose, initial = 'pen' }: { onClose: () => void; initial?: Tab }) {
   const [tab, setTab] = useState<Tab>(initial);
   return (
     <Modal title="Pen, stylus & cursor" onClose={onClose} wide>
       <div className="mb-4 flex gap-1 rounded-xl bg-slate-100 p-1 dark:bg-white/5" role="tablist">
-        {(['pen', 'stylus', 'cursor', 'storage'] as Tab[]).map((t) => (
+        {(['pen', 'colours', 'stylus', 'cursor', 'storage'] as Tab[]).map((t) => (
           <button key={t} role="tab" data-testid={`tab-${t}`} onClick={() => setTab(t)} className={cx('flex-1 rounded-lg py-1.5 text-[13px] font-medium capitalize', tab === t ? 'bg-white text-slate-800 shadow-sm dark:bg-white/15 dark:text-white' : 'text-slate-500')}>
-            {t === 'stylus' ? 'Stylus shortcuts' : t}
+            {t === 'stylus' ? 'Stylus shortcuts' : t === 'colours' ? 'Colour keys' : t}
           </button>
         ))}
       </div>
       {tab === 'pen' && <PenTab />}
+      {tab === 'colours' && <ColourKeysTab />}
       {tab === 'stylus' && <StylusTab />}
       {tab === 'cursor' && <CursorTab />}
       {tab === 'storage' && <StorageTab />}
@@ -38,6 +40,7 @@ function PenTab() {
   const pen = useBoard((s) => s.pen);
   const style = useBoard((s) => s.styles.pen);
   const eraserSize = useBoard((s) => s.eraserSize);
+  const shapeSnap = useBoard((s) => s.shapeSnap);
   const st = useBoard.getState();
   return (
     <div className="space-y-5">
@@ -81,6 +84,14 @@ function PenTab() {
           <b className="text-[13px]">Palm rejection</b>
           <br />
           <span className="text-[12px] text-slate-500">Ignore touches while the pen is near the screen or writing, and large contact patches (a resting hand).</span>
+        </span>
+      </label>
+      <label className="flex cursor-pointer items-start gap-3">
+        <input type="checkbox" className="mt-1 accent-brand-600" checked={shapeSnap} onChange={(e) => st.set({ shapeSnap: e.target.checked })} data-testid="shape-snap" />
+        <span>
+          <b className="text-[13px]">Hold to snap shapes</b>
+          <br />
+          <span className="text-[12px] text-slate-500">Draw a line, circle, rectangle, triangle or arrow and keep the pen still at the end for half a second: it becomes a clean shape. Ordinary writing is never changed.</span>
         </span>
       </label>
       <PressureTester />
@@ -262,6 +273,89 @@ function Field({ label, hint, children }: { label: string; hint?: string; childr
       <div className="mb-1.5 text-[13px] font-semibold">{label}</div>
       <div className="flex items-center gap-3">{children}</div>
       {hint && <div className="mt-1 text-[11px] text-slate-500">{hint}</div>}
+    </div>
+  );
+}
+
+// ---------------- Colour keys ----------------
+function ColourKeysTab() {
+  const keys = useBoard((s) => s.colorKeys);
+  const save = (next: ColorKeys) => useBoard.getState().set({ colorKeys: next });
+  return (
+    <div className="space-y-6" data-testid="colour-keys">
+      <p className="text-[12px] text-slate-500">
+        Press a key to switch the colour of the tool you are using. Click a key box and press any key or combination (letters, numbers,
+        F-keys, Alt/Shift/Ctrl + key – handy for tablet express keys). Backspace clears it, Esc cancels.
+      </p>
+      <KeyList title="Pen, pencil, shapes & text" list={keys.ink} onChange={(ink) => save({ ...keys, ink })} which="ink" />
+      <KeyList title="Highlighter" list={keys.highlighter} onChange={(highlighter) => save({ ...keys, highlighter })} which="highlighter" />
+      <Button onClick={() => save(defaultColorKeys())}>
+        <RotateCcw size={14} /> Reset to 1–9
+      </Button>
+    </div>
+  );
+}
+
+function KeyList({ title, list, onChange, which }: { title: string; list: ColorKey[]; onChange: (l: ColorKey[]) => void; which: string }) {
+  const [listening, setListening] = useState<number | null>(null);
+  useEffect(() => {
+    if (listening === null) return;
+    // capture phase: runs before the app's own shortcuts, which must not fire while a key is being assigned
+    const onKey = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (e.key === 'Escape') return setListening(null);
+      if (e.key === 'Backspace' || e.key === 'Delete') {
+        onChange(list.map((k, i) => (i === listening ? { ...k, key: '' } : k)));
+        return setListening(null);
+      }
+      const combo = keyCombo(e);
+      if (!combo) return; // a lone modifier: wait for the real key
+      // a key can pick only one colour per list: take it away from any other row
+      onChange(list.map((k, i) => (i === listening ? { ...k, key: combo } : k.key === combo ? { ...k, key: '' } : k)));
+      setListening(null);
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [listening, list, onChange]);
+
+  return (
+    <div>
+      <div className="mb-2 text-[13px] font-semibold">{title}</div>
+      <div className="space-y-1.5">
+        {list.map((k, i) => (
+          <div key={i} className="flex items-center gap-2" data-testid={`colour-key-${which}-${i}`}>
+            <label className="relative h-7 w-7 shrink-0 cursor-pointer overflow-hidden rounded-full border border-black/15" style={{ background: k.color }} title="Change colour">
+              <input type="color" value={k.color} onChange={(e) => onChange(list.map((x, j) => (j === i ? { ...x, color: e.target.value } : x)))} className="absolute inset-0 cursor-pointer opacity-0" />
+            </label>
+            <button
+              type="button"
+              data-testid="key-capture"
+              onClick={() => setListening(listening === i ? null : i)}
+              className={cx(
+                'min-w-[110px] rounded-lg border px-2.5 py-1 text-left font-mono text-[12px]',
+                listening === i ? 'animate-pulse border-brand-500 bg-brand-50 text-brand-700 dark:bg-brand-500/20 dark:text-brand-100' : 'border-slate-200 text-slate-700 dark:border-white/10 dark:text-slate-200',
+              )}
+            >
+              {listening === i ? 'Press a key…' : k.key || <span className="text-slate-400">no key</span>}
+            </button>
+            {k.key && BUILT_IN[k.key] && <span className="text-[11px] text-amber-600 dark:text-amber-400">replaces “{BUILT_IN[k.key]}”</span>}
+            <button type="button" title="Remove" onClick={() => onChange(list.filter((_, j) => j !== i))} className="ml-auto rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-red-600 dark:hover:bg-white/10">
+              <Trash2 size={14} />
+            </button>
+          </div>
+        ))}
+      </div>
+      {list.length < 20 && (
+        <button
+          type="button"
+          data-testid={`add-colour-key-${which}`}
+          onClick={() => (onChange([...list, { key: '', color: '#3b82f6' }]), setListening(list.length))}
+          className="mt-2 flex items-center gap-1 rounded-lg px-2 py-1 text-[12px] text-brand-600 hover:bg-brand-50 dark:text-brand-300 dark:hover:bg-white/5"
+        >
+          <Plus size={14} /> Add a colour
+        </button>
+      )}
     </div>
   );
 }

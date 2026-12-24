@@ -122,6 +122,8 @@ export interface PdfPageElement extends BaseElement {
   /** Set when an old JPG-preview page was switched to on-device rendering (kept so it can be switched back). */
   legacyAssetId?: string;
   label?: string;
+  /** Stacked below the previous page (side-by-side layout). Numbered like 3.1, 3.2 after page 3. */
+  sub?: boolean;
   /** "Deleted" from the arrangement. The original PDF and this page's ink are kept, so it can be restored. */
   hidden?: boolean;
   pdfAssetId: string; // original pdf file
@@ -139,6 +141,8 @@ export interface PageElement extends BaseElement {
   height: number;
   bg: BgSettings;
   label?: string;
+  /** Stacked below the previous page (side-by-side layout). Numbered like 3.1, 3.2 after page 3. */
+  sub?: boolean;
   hidden?: boolean;
 }
 

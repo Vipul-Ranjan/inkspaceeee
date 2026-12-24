@@ -11,6 +11,7 @@ import { TextEditor } from './TextEditor';
 import { insertImageFiles } from '../lib/insert';
 import { importPdfFile } from '../lib/pdf';
 import { erasable } from '../lib/erase';
+import { recognizeShape } from '../lib/shapes';
 import { cssBackground, hexToRgb, rulingOf } from '../lib/patterns';
 import { inkFill, inkOpacity, type InkVariant } from '../lib/inks';
 import { INSTANT_ACTIONS, recordPen, shapePressure } from '../lib/stylus';
@@ -39,6 +40,9 @@ interface Gesture {
   downSX?: number;
   downSY?: number;
   moved?: boolean; // moved beyond the tap threshold
+  /** hold-to-snap: where the pen last came to rest (screen), and whether the stroke became a clean shape */
+  hold?: { sx: number; sy: number };
+  snapped?: boolean;
 }
 
 const MIN_SCALE = 0.05;
@@ -59,6 +63,7 @@ export function BoardCanvas() {
   const lassoPts = useRef<number[]>([]);
   const lastPenAt = useRef(0);
   const longPressTimer = useRef<number | undefined>(undefined);
+  const snapTimer = useRef<number | undefined>(undefined);
   const lastTap = useRef<{ t: number; sx: number; sy: number; ids: string[] } | null>(null);
   const [pointerKind, setPointerKind] = useState<'mouse' | 'pen' | 'touch'>('mouse');
   const pointerKindRef = useRef<string>('mouse');
@@ -384,6 +389,7 @@ export function BoardCanvas() {
         return;
       }
       if (gs.mode === 'draw' && gs.stroke) {
+        if (gs.snapped) return; // already a clean shape: further wobble is ignored until the pen lifts
         const r = containerRef.current!.getBoundingClientRect();
         const pts = gs.stroke.points;
         const minDist = 0.6 / st.camera.scale;
@@ -412,6 +418,13 @@ export function BoardCanvas() {
           const lx = pts[pts.length - 3], ly = pts[pts.length - 2];
           if (Math.hypot(x - lx, y - ly) < minDist) continue;
           pts.push(x, y, pp);
+        }
+        // hold to snap: each time the pen moves on, restart a short timer; if it stays still, try to snap
+        if (st.shapeSnap && (gs.stroke.kind === 'pen' || gs.stroke.kind === 'pencil') && (!gs.hold || Math.hypot(sx - gs.hold.sx, sy - gs.hold.sy) > 4)) {
+          gs.hold = { sx, sy };
+          clearTimeout(snapTimer.current);
+          const pid = gs.pointerId;
+          snapTimer.current = window.setTimeout(() => trySnap(pid), 500);
         }
         drawLive();
         return;
@@ -445,6 +458,17 @@ export function BoardCanvas() {
       }
     };
 
+    /** The pen has rested at the end of the stroke: replace it with a clean shape if it looks like one. */
+    const trySnap = (pointerId: number) => {
+      const gs = g.current;
+      if (gs.mode !== 'draw' || gs.pointerId !== pointerId || !gs.stroke || gs.snapped) return;
+      const shape = recognizeShape(gs.stroke.points, useBoard.getState().camera.scale);
+      if (!shape) return;
+      gs.stroke.points = shape.points;
+      gs.snapped = true;
+      drawLive();
+    };
+
     const onUp = (e: PointerEvent) => {
       if (isTouch(e)) {
         touches.current.delete(e.pointerId);
@@ -459,6 +483,7 @@ export function BoardCanvas() {
       const gs = g.current;
       if (gs.pointerId !== e.pointerId || !gs.mode) return;
       clearTimeout(longPressTimer.current);
+      clearTimeout(snapTimer.current);
       const st = useBoard.getState();
       try {
         el.releasePointerCapture(e.pointerId);
@@ -477,7 +502,7 @@ export function BoardCanvas() {
           sm.rx = up.x;
           sm.ry = up.y;
         }
-        if (sm && sm.k < 1 && s.kind !== 'highlighter' && Math.hypot(sm.rx - sm.x, sm.ry - sm.y) > 0.5) {
+        if (sm && sm.k < 1 && s.kind !== 'highlighter' && !gs.snapped && Math.hypot(sm.rx - sm.x, sm.ry - sm.y) > 0.5) {
           // the smoothed line lags behind the pen: finish it where the pen was lifted
           for (let i = 1; i <= 4; i++) s.points.push(sm.x + ((sm.rx - sm.x) * i) / 4, sm.y + ((sm.ry - sm.y) * i) / 4, sm.p + ((sm.rp - sm.p) * i) / 4);
         }

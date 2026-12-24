@@ -1,12 +1,12 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowDown, ArrowUp, Columns3, Rows3, CloudUpload, ChevronFirst, ChevronLast, ChevronLeft, ChevronRight, Copy, Download, FileDown, FilePlus2, FileUp, MoreHorizontal, PanelLeftClose, Paintbrush, Pencil, RotateCcw, Trash2,
+  ArrowDown, ArrowUp, ArrowDownToLine, Columns3, CornerDownRight, CornerLeftUp, Rows3, CloudUpload, ChevronFirst, ChevronLast, ChevronLeft, ChevronRight, Copy, Download, FileDown, FilePlus2, FileUp, MoreHorizontal, PanelLeftClose, Paintbrush, Pencil, RotateCcw, Trash2,
 } from 'lucide-react';
 import { useBoard } from '../store/board';
 import { useWorkspace } from '../store/workspace';
 import type { BgSettings, CanvasElement } from '../types';
 import {
-  addBlankPage, setPageLayout, currentPage, deletePages, downloadOriginalPdf, duplicatePage, exportPagesPdf, goToPage, isPage, missingPdfPages, orderedPages, pageThumbnail, renamePage, reorderPage, restorePdfPages, setPageBg, type AnyPage,
+  addBlankPage, setPageLayout, currentPage, deletePages, downloadOriginalPdf, duplicatePage, exportPagesPdf, goToPage, isPage, missingPdfPages, orderedPages, pageNumbers, pageThumbnail, renamePage, reorderPage, restorePdfPages, setPageBg, setSubPage, type AnyPage,
 } from '../lib/pages';
 import { elementBounds } from '../lib/geometry';
 import { Button, IconButton, Menu, MenuItem, MenuSep, Modal, cx } from './ui';
@@ -44,6 +44,8 @@ export function PagesPane() {
   const elements = useBoard((s) => s.elements);
   const camera = useBoard((s) => s.camera);
   const pages = useMemo(() => orderedPages(elements), [elements]);
+  const nums = useMemo(() => pageNumbers(pages), [pages]);
+  const mainCount = nums.filter((n) => !n.includes('.')).length;
   const direction = useWorkspace((s) => (s.currentBoardId && s.nodes[s.currentBoardId]?.pageLayout) || 'vertical');
   const [sigs, setSigs] = useState<Map<string, number>>(new Map());
   const [confirm, setConfirm] = useState<AnyPage | null>(null);
@@ -94,13 +96,18 @@ export function PagesPane() {
         >
           {(close) => (
             <>
-              <div className="px-2.5 pb-1 pt-1.5 text-[11px] text-slate-400">{cur ? `After page ${curIndex + 1}` : 'New page'}</div>
+              <div className="px-2.5 pb-1 pt-1.5 text-[11px] text-slate-400">{cur ? `After page ${nums[curIndex]}` : 'New page'}</div>
               <MenuItem onClick={() => (close(), addBlankPage({ where, bg: { kind: 'plain', paper: '#ffffff' } }))}>Blank page</MenuItem>
               <MenuItem onClick={() => (close(), addBlankPage({ where, bg: { ...boardBg } }))}>Page with board background</MenuItem>
               <MenuItem onClick={() => (close(), addBlankPage({ where, bg: { kind: 'lines', paper: '#ffffff' } }))}>Ruled page</MenuItem>
               <MenuItem onClick={() => (close(), addBlankPage({ where, bg: { kind: 'graph', paper: '#ffffff' } }))}>Graph page</MenuItem>
               <MenuItem onClick={() => (close(), addBlankPage({ where, bg: { kind: 'cornell', paper: '#ffffff' } }))}>Cornell notes page</MenuItem>
               <MenuItem onClick={() => (close(), addBlankPage({ where, landscape: true, bg: { kind: 'plain', paper: '#ffffff' } }))}>Blank page (landscape)</MenuItem>
+              {cur && (
+                <MenuItem icon={<ArrowDownToLine size={14} />} onClick={() => (close(), addBlankPage({ where: { id: cur.id, side: 'below' } }))}>
+                  <span data-testid="add-page-below">Page below {nums[curIndex]} (sub-page)</span>
+                </MenuItem>
+              )}
               <MenuSep />
               <div className="px-2.5 pb-1 pt-1.5 text-[11px] text-slate-400">Arrange pages</div>
               <MenuItem icon={<Rows3 size={14} />} hint={direction === 'vertical' ? '✓' : undefined} onClick={() => (close(), setPageLayout('vertical'))}>
@@ -130,8 +137,8 @@ export function PagesPane() {
           <IconButton title="Previous page (Page Up)" className="!h-7 !w-7" disabled={curIndex <= 0} onClick={() => go(curIndex - 1)} testid="prev-page">
             <ChevronLeft size={16} />
           </IconButton>
-          <span className="text-[12px] tabular-nums text-slate-500" data-testid="page-indicator">
-            {curIndex + 1} / {pages.length}
+          <span className="text-[12px] tabular-nums text-slate-500" data-testid="page-indicator" title={curIndex >= 0 ? `Page ${curIndex + 1} of ${pages.length}` : undefined}>
+            {nums[curIndex] ?? 0} / {mainCount}
           </span>
           <IconButton title="Next page (Page Down)" className="!h-7 !w-7" disabled={curIndex >= pages.length - 1} onClick={() => go(curIndex + 1)} testid="next-page">
             <ChevronRight size={16} />
@@ -183,8 +190,9 @@ export function PagesPane() {
               setDrag(null);
             }}
             onDragEnd={() => setDrag(null)}
-            className="relative pb-3"
+            className={cx('relative pb-3', p.sub && i > 0 && 'pl-3')}
           >
+            {p.sub && i > 0 && <CornerDownRight size={12} className="absolute left-0 top-2 text-slate-300" />}
             {drag && drag.over === i && drag.id !== p.id && <div className="absolute -top-1.5 left-0 right-0 h-0.5 rounded bg-brand-500" />}
             {drag && i === pages.length - 1 && drag.over === pages.length && <div className="absolute -bottom-0.5 left-0 right-0 h-0.5 rounded bg-brand-500" />}
             <div className={cx('group relative cursor-pointer rounded-lg p-1', cur?.id === p.id ? 'bg-brand-50 ring-2 ring-brand-500 dark:bg-brand-500/15' : 'hover:bg-slate-100 dark:hover:bg-white/5', drag?.id === p.id && 'opacity-40')}>
@@ -192,12 +200,12 @@ export function PagesPane() {
                 <Thumb page={p} sig={sigs.get(p.id) ?? p.updatedAt} />
               </div>
               <div className="mt-1 flex items-center gap-1 px-0.5">
-                <span className={cx('min-w-[18px] rounded px-1 text-center text-[11px] font-semibold tabular-nums', cur?.id === p.id ? 'bg-brand-600 text-white' : 'bg-slate-100 text-slate-600 dark:bg-white/10 dark:text-slate-300')}>{i + 1}</span>
+                <span className={cx('min-w-[18px] rounded px-1 text-center text-[11px] font-semibold tabular-nums', cur?.id === p.id ? 'bg-brand-600 text-white' : 'bg-slate-100 text-slate-600 dark:bg-white/10 dark:text-slate-300')} data-testid="page-number">{nums[i]}</span>
                 {renaming === p.id ? (
                   <input
                     autoFocus
                     defaultValue={p.label ?? ''}
-                    placeholder={p.type === 'pdfpage' ? `${p.title} p${p.pageIndex + 1}` : `Page ${i + 1}`}
+                    placeholder={p.type === 'pdfpage' ? `${p.title} p${p.pageIndex + 1}` : `Page ${nums[i]}`}
                     onBlur={(e) => (renamePage(p.id, e.target.value), setRenaming(null))}
                     onKeyDown={(e) => {
                       e.stopPropagation();
@@ -208,11 +216,12 @@ export function PagesPane() {
                   />
                 ) : (
                   <span className="block min-w-0 flex-1 truncate text-[11px] text-slate-500" onDoubleClick={() => setRenaming(p.id)} title="Double-click to rename">
-                    {p.label ?? (p.type === 'pdfpage' ? `${p.title} · p${p.pageIndex + 1}` : `Page ${i + 1}`)}
+                    {p.label ?? (p.type === 'pdfpage' ? `${p.title} · p${p.pageIndex + 1}` : `Page ${nums[i]}`)}
                   </span>
                 )}
                 <Menu
-                  align="left"
+                  align="right"
+                  portal
                   trigger={(open) => (
                     <button data-testid="page-menu" title="Page actions" className="rounded p-0.5 text-slate-400 hover:bg-slate-200 hover:text-slate-700 dark:hover:bg-white/10" onClick={open}>
                       <MoreHorizontal size={15} />
@@ -224,6 +233,17 @@ export function PagesPane() {
                       <MenuItem icon={<Pencil size={14} />} onClick={() => (close(), setRenaming(p.id))}>Rename</MenuItem>
                       <MenuItem icon={<FilePlus2 size={14} />} onClick={() => (close(), addBlankPage({ where: { id: p.id, side: 'before' } }))}>Add blank page before</MenuItem>
                       <MenuItem icon={<FilePlus2 size={14} />} onClick={() => (close(), addBlankPage({ where: { id: p.id, side: 'after' } }))}>Add blank page after</MenuItem>
+                      <MenuItem icon={<ArrowDownToLine size={14} />} onClick={() => (close(), addBlankPage({ where: { id: p.id, side: 'below' } }))}>
+                        <span data-testid="menu-add-below">Add page below ({nums[i].split('.')[0]}.{(nums[i].split('.')[1] ? +nums[i].split('.')[1] : 0) + 1})</span>
+                      </MenuItem>
+                      {i > 0 &&
+                        (p.sub ? (
+                          <MenuItem icon={<CornerLeftUp size={14} />} onClick={() => (close(), setSubPage(p.id, false))}>Make it a main page</MenuItem>
+                        ) : (
+                          <MenuItem icon={<CornerDownRight size={14} />} onClick={() => (close(), setSubPage(p.id, true))}>
+                            Make sub-page of {nums[i - 1].split('.')[0]}
+                          </MenuItem>
+                        ))}
                       <MenuItem icon={<Copy size={14} />} onClick={() => (close(), duplicatePage(p.id))}>Duplicate</MenuItem>
                       {p.type === 'page' && <MenuItem icon={<Paintbrush size={14} />} onClick={() => (close(), setBgFor(p.id))}>Page background…</MenuItem>}
                       <MenuItem icon={<ArrowUp size={14} />} onClick={() => (close(), reorderPage(p.id, i - 1))}>Move up</MenuItem>
@@ -267,7 +287,7 @@ export function PagesPane() {
       )}
 
       {confirm && (
-        <Modal title={`Delete page ${pages.findIndex((q) => q.id === confirm.id) + 1}?`} onClose={() => setConfirm(null)}>
+        <Modal title={`Delete page ${nums[pages.findIndex((q) => q.id === confirm.id)] ?? ''}?`} onClose={() => setConfirm(null)}>
           <p>The page and the handwriting, text and images on it will be removed. Other pages aren't affected.</p>
           {confirm.type === 'pdfpage' && <p className="mt-2 text-[12px] text-slate-500">The original PDF file is kept unchanged – you can restore deleted PDF pages from the bottom of the page list.</p>}
           <p className="mt-2 text-[12px] text-slate-500">You can also undo this with Ctrl+Z.</p>

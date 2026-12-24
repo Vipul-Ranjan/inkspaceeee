@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 
 export function cx(...c: (string | false | null | undefined)[]) {
@@ -27,20 +28,58 @@ export function IconButton({
   );
 }
 
-export function Menu({ trigger, children, align = 'left', up }: { trigger: (open: () => void) => ReactNode; children: (close: () => void) => ReactNode; align?: 'left' | 'right'; up?: boolean }) {
+/**
+ * A dropdown menu. `portal` renders it on top of everything, positioned at the trigger and kept on screen –
+ * for triggers inside a scrolling or narrow container (e.g. the page list) that would otherwise clip it.
+ */
+export function Menu({ trigger, children, align = 'left', up, portal }: { trigger: (open: () => void) => ReactNode; children: (close: () => void) => ReactNode; align?: 'left' | 'right'; up?: boolean; portal?: boolean }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
+  const pop = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
   useEffect(() => {
     if (!open) return;
-    const h = (e: PointerEvent) => !ref.current?.contains(e.target as Node) && setOpen(false);
+    const h = (e: PointerEvent) => !ref.current?.contains(e.target as Node) && !pop.current?.contains(e.target as Node) && setOpen(false);
     const k = (e: KeyboardEvent) => e.key === 'Escape' && setOpen(false);
+    // a portalled menu doesn't follow its trigger when something scrolls: close it instead
+    const s = (e: Event) => portal && !pop.current?.contains(e.target as Node) && setOpen(false);
     window.addEventListener('pointerdown', h, true);
     window.addEventListener('keydown', k);
+    window.addEventListener('scroll', s, true);
     return () => {
       window.removeEventListener('pointerdown', h, true);
       window.removeEventListener('keydown', k);
+      window.removeEventListener('scroll', s, true);
     };
-  }, [open]);
+  }, [open, portal]);
+  useLayoutEffect(() => {
+    if (!open || !portal || !ref.current || !pop.current) return setPos(null);
+    const t = ref.current.getBoundingClientRect();
+    const m = pop.current.getBoundingClientRect();
+    let left = align === 'right' ? t.right - m.width : t.left;
+    left = Math.max(8, Math.min(left, innerWidth - m.width - 8));
+    let top = up ? t.top - m.height - 8 : t.bottom + 4;
+    if (top + m.height > innerHeight - 8) top = t.top - m.height - 4; // no room below: open upwards
+    setPos({ left, top: Math.max(8, top) });
+  }, [open, portal, align, up]);
+  if (portal)
+    return (
+      <div className="relative" ref={ref}>
+        {trigger(() => setOpen((o) => !o))}
+        {open &&
+          createPortal(
+            <div
+              ref={pop}
+              data-overlay
+              className="pointer-events-auto fixed z-[70] min-w-[210px] rounded-xl border border-slate-200 bg-white p-1 shadow-float animate-in dark:border-white/10 dark:bg-[#1b1e25]"
+              style={pos ? { left: pos.left, top: pos.top } : { left: -9999, top: 0, visibility: 'hidden' }}
+            >
+              {children(() => setOpen(false))}
+            </div>,
+            document.body,
+          )}
+      </div>
+    );
   return (
     <div className="relative" ref={ref}>
       {trigger(() => setOpen((o) => !o))}

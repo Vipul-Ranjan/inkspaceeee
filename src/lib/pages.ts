@@ -40,6 +40,26 @@ export function orderedPages(elements: Record<string, CanvasElement>): AnyPage[]
     });
 }
 
+/**
+ * Page numbers in notebook order: "1", "2", "3", then sub-pages stacked below page 3 are "3.1", "3.2", … and the
+ * next main page is "4". The first page is always a main page.
+ */
+export function pageNumbers(pages: AnyPage[]): string[] {
+  let main = 0, sub = 0;
+  return pages.map((p, i) => {
+    if (i > 0 && p.sub) return `${main}.${++sub}`;
+    sub = 0;
+    return String(++main);
+  });
+}
+
+/** Index just past page i's sub-pages (where the next main page starts). */
+function endOfGroup(order: AnyPage[], i: number) {
+  let j = i + 1;
+  while (j < order.length && order[j].sub) j++;
+  return j;
+}
+
 /** Ink, text, images… that belong to a page: their centre lies on it. */
 export function contentsOf(p: AnyPage, elements: Record<string, CanvasElement>) {
   const r = pageRect(p);
@@ -73,21 +93,33 @@ function layout(order: AnyPage[], contents: Map<string, CanvasElement[]>, anchor
   const row = pageDirection() === 'horizontal';
   const out: CanvasElement[] = [];
   let y = a.y;
-  let x = a.left ?? a.cx - W(order[0]) / 2;
-  for (const p of order) {
-    // column: pages centred under each other · row: pages side by side, tops aligned
-    const nx = row ? x : a.cx - W(p) / 2;
-    const dx = nx - p.x, dy = y - p.y;
+  let colX = a.left ?? a.cx - W(order[0]) / 2, colW = 0;
+  for (let i = 0; i < order.length; i++) {
+    const p = order[i];
+    // column: pages centred under each other · row: pages side by side, tops aligned, and
+    // sub-pages (3.1, 3.2 …) stacked under their page in the same column
+    let nx: number;
+    if (!row) nx = a.cx - W(p) / 2;
+    else {
+      if (i > 0 && !p.sub) {
+        colX += colW + PAGE_GAP;
+        colW = 0;
+        y = a.y;
+      }
+      nx = colX;
+      colW = Math.max(colW, W(p));
+    }
+    const ny = y;
+    const dx = nx - p.x, dy = ny - p.y;
     if (Math.abs(dx) > 0.01 || Math.abs(dy) > 0.01) {
-      out.push({ ...p, x: nx, y });
+      out.push({ ...p, x: nx, y: ny });
       // anchored annotations follow their page by themselves (only the page record is written);
       // older unanchored ones are moved once and become anchored in the process
       for (const c of contents.get(p.id) ?? []) if (!c.pageId || !anchoringEnabled()) out.push({ ...c, x: c.x + dx, y: c.y + dy } as CanvasElement);
     } else if (!(p.id in useBoard.getState().elements)) {
       out.push(p); // a new page that happens to be in place already
     }
-    if (row) x += W(p) + PAGE_GAP;
-    else y += H(p) + PAGE_GAP;
+    y = ny + H(p) + PAGE_GAP;
   }
   return out;
 }
@@ -154,7 +186,11 @@ export function currentPage(pages: AnyPage[], cam: { x: number; y: number; scale
 export interface NewPageOpts {
   bg?: BgSettings;
   landscape?: boolean;
-  where?: { id: string; side: 'before' | 'after' } | null; // default: at the end
+  /**
+   * Default: at the end. 'after' a page goes after its sub-pages (a new main page); 'below' stacks a
+   * sub-page (3.1 …) right under the page; 'before' a sub-page adds another sub-page.
+   */
+  where?: { id: string; side: 'before' | 'after' | 'below' } | null;
 }
 
 export function addBlankPage(opts: NewPageOpts = {}): PageElement | undefined {
@@ -167,14 +203,17 @@ export function addBlankPage(opts: NewPageOpts = {}): PageElement | undefined {
   else if (ref && opts.landscape === undefined && ref.type === 'pdfpage') [w, h] = [W(ref), H(ref)]; // match the PDF's paper size
   else if (ref && opts.landscape === undefined && ref.type === 'page') [w, h] = [W(ref), H(ref)];
   const bg: BgSettings = opts.bg ?? (ref?.type === 'page' ? ref.bg : { kind: 'plain', paper: '#ffffff' });
+  const order = [...pages];
+  const i = opts.where ? order.findIndex((p) => p.id === opts.where!.id) : -1;
+  const side = opts.where?.side;
+  const sub = i >= 0 && (side === 'below' || (side === 'before' && i > 0 && !!order[i].sub));
   const page: PageElement = {
     id: uid(), boardId: st.boardId, type: 'page', x: 0, y: 0, width: w, height: h, bg,
     rotation: 0, scaleX: 1, scaleY: 1, z: lowestZ(), locked: true, updatedAt: 0,
+    ...(sub ? { sub: true } : {}),
   };
-  const order = [...pages];
-  const i = opts.where ? order.findIndex((p) => p.id === opts.where!.id) : -1;
   if (i < 0) order.push(page);
-  else order.splice(opts.where!.side === 'before' ? i : i + 1, 0, page);
+  else order.splice(side === 'before' ? i : side === 'below' ? i + 1 : endOfGroup(order, i), 0, page);
   const anchor = anchorOf(pages);
   const changes = layout(order, contentsMap(pages, st.elements), anchor);
   if (!changes.some((c) => c.id === page.id)) changes.push({ ...page, x: anchor.cx - w / 2, y: anchor.y });
@@ -214,7 +253,8 @@ export function duplicatePage(id: string) {
   let z = st.nextZ();
   const copy = { ...p, id: uid(), label: p.label ? p.label + ' (copy)' : undefined, z: lowestZ() } as AnyPage;
   const order = [...pages];
-  order.splice(order.findIndex((q) => q.id === id) + 1, 0, copy);
+  const at = order.findIndex((q) => q.id === id);
+  order.splice(p.sub ? at + 1 : endOfGroup(order, at), 0, copy); // a main page's copy goes after its sub-pages
   const changes = layout(order, cm, anchorOf(pages));
   const placed = (changes.find((c) => c.id === copy.id) as AnyPage | undefined) ?? copy;
   if (!changes.some((c) => c.id === copy.id)) changes.push(placed);
@@ -222,6 +262,19 @@ export function duplicatePage(id: string) {
   for (const c of cm.get(id) ?? []) {
     changes.push({ ...c, id: uid(), z: z++, pageId: undefined, docId: undefined, rel: undefined, x: placed.x + (c.x - p.x), y: placed.y + (c.y - p.y) } as CanvasElement);
   }
+  st.commit(changes);
+}
+
+/** Turn a page into a sub-page of the page before it (3 → 2.1), or back into a main page. */
+export function setSubPage(id: string, sub: boolean) {
+  const st = useBoard.getState();
+  const pages = orderedPages(st.elements);
+  const i = pages.findIndex((p) => p.id === id);
+  if (i <= 0 || !!pages[i].sub === sub) return;
+  const order = pages.map((p, j) => (j === i ? ({ ...p, sub: sub || undefined } as AnyPage) : p));
+  const changes = layout(order, contentsMap(pages, st.elements), anchorOf(pages));
+  if (!changes.some((c) => c.id === id)) changes.push(order[i]);
+  else changes.forEach((c, k) => c.id === id && (changes[k] = { ...c, sub: sub || undefined } as CanvasElement));
   st.commit(changes);
 }
 
@@ -355,8 +408,10 @@ export async function exportPagesPdf(to: 'download' | 'drive' = 'download') {
   if (!pages.length) return useToasts.getState().push('This board has no pages yet', 'info');
   const tid = useToasts.getState().push('Building PDF of pages…', 'progress');
   try {
-    const { PDFDocument, degrees } = await import('pdf-lib');
+    const { PDFDocument, PDFName, PDFString, StandardFonts, degrees, rgb } = await import('pdf-lib');
     const out = await PDFDocument.create();
+    const numbers = pageNumbers(pages);
+    const font = await out.embedFont(StandardFonts.Helvetica);
     // null = pdf-lib can't use this PDF's pages (password-protected or unreadable): draw them as shown on screen
     const sources = new Map<string, Awaited<ReturnType<typeof PDFDocument.load>> | null>();
     let drawnAsImages = 0;
@@ -408,6 +463,13 @@ export async function exportPagesPdf(to: 'download' | 'drive' = 'download') {
         page.drawImage(img, { x: 0, y: 0, width: r.w * 0.75, height: r.h * 0.75 });
       }
     }
+    // page numbers (1, 2, 3, 3.1, 3.2, 4 …): printed in each page's bottom-right corner, and as the PDF's
+    // page labels so viewers show the same numbers in their page box and thumbnails
+    out.getPages().forEach((page, i) => stampPageNumber(page, numbers[i], font, degrees, rgb));
+    out.catalog.set(
+      PDFName.of('PageLabels'),
+      out.context.obj({ Nums: numbers.flatMap((n, i) => [i, out.context.obj({ P: PDFString.of(n) })]) }),
+    );
     const ws = useWorkspace.getState();
     const name = ws.currentBoardId ? ws.nodes[ws.currentBoardId]?.name ?? 'pages' : 'pages';
     out.setTitle(name);
@@ -431,6 +493,20 @@ export async function exportPagesPdf(to: 'download' | 'drive' = 'download') {
     console.error(e);
     useToasts.getState().update(tid, 'PDF export failed: ' + (e as Error).message, 'error', 6000);
   }
+}
+
+type PdfLib = typeof import('pdf-lib');
+/** Print `text` small and grey in the page's bottom-right corner as the page is displayed (honours /Rotate). */
+function stampPageNumber(page: import('pdf-lib').PDFPage, text: string, font: import('pdf-lib').PDFFont, degrees: PdfLib['degrees'], rgb: PdfLib['rgb']) {
+  const size = 9, margin = 16;
+  const { width: W, height: H } = page.getSize();
+  const rot = ((page.getRotation().angle % 360) + 360) % 360;
+  const dispW = rot === 90 || rot === 270 ? H : W;
+  // position in display coordinates (origin bottom-left of the page as shown) …
+  const u = dispW - margin - font.widthOfTextAtSize(text, size), v = margin;
+  // … mapped into the page's own coordinates
+  const [x, y] = rot === 90 ? [W - v, u] : rot === 180 ? [W - u, H - v] : rot === 270 ? [v, H - u] : [u, v];
+  page.drawText(text, { x, y, size, font, color: rgb(0.45, 0.45, 0.5), rotate: degrees(rot) });
 }
 
 export { pdfPageImage };
