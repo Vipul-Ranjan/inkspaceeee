@@ -393,7 +393,7 @@ function StorageTab() {
       <div className="rounded-xl bg-slate-50 p-3 text-[12px] leading-relaxed dark:bg-white/5">
         <b>Where things are kept</b>
         <ul className="mt-1 list-disc pl-4 text-slate-600 dark:text-slate-300">
-          <li>Original PDFs and images you insert → your Google Drive (“Inkspace Files”), uploaded once.</li>
+          <li>Original PDFs and images you insert → your Google Drive (“Inkspace Files”, one folder per board), uploaded once.</li>
           <li>Handwriting, page order, hidden pages, backgrounds → Firestore (small records).</li>
           <li>PDF page previews and thumbnails → this device only (re-created from the PDF whenever needed).</li>
           <li>Exported PDFs → downloaded; saved to Drive only when you press the Drive button.</li>
@@ -413,7 +413,7 @@ function StorageTab() {
         <div className="font-semibold">PDFs imported with older versions</div>
         <p className="text-[12px] text-slate-500">
           {legacy.withPreviews} page{legacy.withPreviews === 1 ? '' : 's'} still use a stored JPG preview; {legacy.switched} switched to on-device rendering.
-          Switching is reversible and never deletes anything from Google Drive – once you're happy, you can delete the old “…-pN.jpg” files from the Inkspace Files folder yourself.
+          Switching is reversible and never deletes anything from Google Drive – once you're happy, you can delete the old “…-pN.jpg” files from the board’s folder in Inkspace Files yourself.
         </p>
         <div className="mt-2 flex flex-wrap gap-2">
           <Button disabled={busy || !legacy.withPreviews} onClick={() => run(() => switchLegacyPdfPages(true), 'Old PDF pages now render from the original PDF')}>

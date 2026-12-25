@@ -78,7 +78,7 @@ Firebase Cloud Storage now requires the pay-as-you-go Blaze plan, so attachments
    Under **Test users**, add your own Gmail. Leave the app in **Testing**; that's fine for personal use.
 3. The first time you sign in, Google may say "Google hasn't verified this app". It's your own app, so click **Continue**.
 
-The app only asks for `drive.file`, which means it can see **only the files it created itself**: an `Inkspace Files` folder in your Drive.
+The app only asks for `drive.file`, which means it can see **only the files it created itself**: an `Inkspace Files` folder in your Drive, with one sub-folder per board (named after the board and renamed with it). Exported PDFs saved to Drive go into the same board folder.
 It never creates sharing links, so the files stay private.
 
 **One honest limitation:** Google gives the browser a Drive access key that lasts about **1 hour**, and renewing it needs a click.
@@ -134,7 +134,7 @@ pen stroke ──► memory ──(≤250 ms, and on tab hide/close)──► In
 
 | What | Where | Notes |
 |---|---|---|
-| Original PDFs, images you insert | **Google Drive** → `Inkspace Files` | Uploaded **once**. A SHA-256 fingerprint is stored with the file (Firestore + Drive app property), so re-importing the same PDF on any device reuses it instead of uploading again. |
+| Original PDFs, images you insert | **Google Drive** → `Inkspace Files/<board name>` | Uploaded **once**. A SHA-256 fingerprint is stored with the file (Firestore + Drive app property), so re-importing the same PDF on any device reuses it instead of uploading again. |
 | PDF page previews & thumbnails | **This device only** (IndexedDB + memory) | Rendered from the original with PDF.js when a page scrolls into view; neighbours pre-rendered when idle; never uploaded; oldest dropped automatically (≈150 pages / 3000 thumbnails kept). |
 | Handwriting, text, shapes | **Firestore** (one small record each) | Each stores its `boardId`, the stable `pageId` of its page and the PDF's `docId`, with its position **relative to the page**. |
 | Page order, hidden pages, backgrounds | **Firestore** (one tiny record per page) | Reordering 100 pages writes ≤100 small page records – annotations aren't rewritten. Deleting a PDF page just hides it; the original file is never touched. |

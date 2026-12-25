@@ -221,7 +221,7 @@ function SyncDialog({ onClose }: { onClose: () => void }) {
         </div>
       ) : !user ? (
         <div className="space-y-4">
-          <p>Sign in with Google to sync notebooks between devices. Strokes go to Cloud Firestore, PDFs and images go to a private “Inkspace Files” folder in your own Google Drive.</p>
+          <p>Sign in with Google to sync notebooks between devices. Strokes go to Cloud Firestore, PDFs and images go to a private “Inkspace Files” folder in your own Google Drive, with one folder per board.</p>
           <Button primary disabled={busy} onClick={() => run(signIn)}>
             {busy ? <Loader2 size={16} className="animate-spin" /> : <LogIn size={16} />} {busy ? 'Waiting for Google window…' : 'Sign in with Google'}
           </Button>

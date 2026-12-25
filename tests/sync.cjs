@@ -21,7 +21,13 @@ const fsDocs = new Map(); // path -> data
 const writeLog = []; // paths written, in order
 let clock = Date.now();
 const tick = () => (clock = Math.max(Date.now(), clock + 1));
-const drive = { files: new Map(), uploads: [], downloads: 0, deletes: 0, nextId: 1 };
+const drive = { files: new Map(), uploads: [], downloads: 0, deletes: 0, patches: 0, nextId: 1 };
+// Drive path of a file, e.g. "Inkspace Files/Lecture PDF"
+const drivePath = (id) => {
+  const out = [];
+  for (let f = drive.files.get(drive.files.get(id)?.parents?.[0]); f; f = drive.files.get(f.parents?.[0])) out.unshift(f.name);
+  return out.join('/');
+};
 const offline = new Set();
 
 function replaceSt(v, now) {
@@ -92,11 +98,26 @@ async function driveRoute(route, ctxName) {
     const meta = JSON.parse(parts[0].body.toString());
     const mime = /content-type:\s*([^\r\n]+)/i.exec(parts[1].headers)?.[1] ?? 'application/octet-stream';
     const id = 'drive' + drive.nextId++;
-    drive.files.set(id, { id, name: meta.name, mime, bytes: parts[1].body, appProperties: meta.appProperties || {} });
+    drive.files.set(id, { id, name: meta.name, mime, bytes: parts[1].body, appProperties: meta.appProperties || {}, parents: meta.parents || ['root'] });
     drive.uploads.push({ id, name: meta.name, mime, size: parts[1].body.length });
     return json({ id });
   }
   const m = /^\/drive\/v3\/files\/([^/]+)$/.exec(url.pathname);
+  if (m && req.method() === 'PATCH') {
+    const f = drive.files.get(decodeURIComponent(m[1]));
+    if (!f) return route.fulfill({ status: 404, body: 'nf' });
+    const meta = JSON.parse(req.postData() || '{}');
+    if (meta.name) f.name = meta.name;
+    const add = url.searchParams.get('addParents'), remove = url.searchParams.get('removeParents');
+    if (remove) f.parents = f.parents.filter((x) => x !== remove);
+    if (add) f.parents.push(add);
+    drive.patches++;
+    return json({ id: f.id });
+  }
+  if (m && req.method() === 'GET' && url.searchParams.get('fields') === 'parents') {
+    const f = drive.files.get(decodeURIComponent(m[1]));
+    return f ? json({ parents: f.parents }) : route.fulfill({ status: 404, body: 'nf' });
+  }
   if (m && url.searchParams.get('alt') === 'media') {
     const f = drive.files.get(decodeURIComponent(m[1]));
     if (!f) return route.fulfill({ status: 404, body: 'nf' });
@@ -107,14 +128,16 @@ async function driveRoute(route, ctxName) {
     const q = url.searchParams.get('q') || '';
     let files = [...drive.files.values()];
     const sha = /key='inkspaceSha256' and value='([0-9a-f]+)'/.exec(q)?.[1];
+    const board = /key='inkspaceBoardId' and value='([^']+)'/.exec(q)?.[1];
+    const name = /name='([^']+)'/.exec(q)?.[1];
     if (sha) files = files.filter((f) => f.appProperties.inkspaceSha256 === sha);
-    else if (/vnd\.google-apps\.folder/.test(q)) files = files.filter((f) => f.mime === 'application/vnd.google-apps.folder');
-    return json({ files: files.map((f) => ({ id: f.id })) });
+    else if (/vnd\.google-apps\.folder/.test(q)) files = files.filter((f) => f.mime === 'application/vnd.google-apps.folder' && (!board || f.appProperties.inkspaceBoardId === board) && (!name || f.name === name));
+    return json({ files: files.map((f) => ({ id: f.id, name: f.name, appProperties: f.appProperties })) });
   }
   if (url.pathname === '/drive/v3/files' && req.method() === 'POST') {
     const meta = JSON.parse(req.postData() || '{}');
     const id = 'drive' + drive.nextId++;
-    drive.files.set(id, { id, name: meta.name, mime: meta.mimeType, bytes: Buffer.alloc(0), appProperties: {} });
+    drive.files.set(id, { id, name: meta.name, mime: meta.mimeType, bytes: Buffer.alloc(0), appProperties: meta.appProperties || {}, parents: meta.parents || ['root'] });
     return json({ id });
   }
   return route.fulfill({ status: 400, body: 'unhandled ' + url.pathname });
@@ -277,6 +300,7 @@ const idbKeys = (d, prefix) =>
   const assetDocs = [...fsDocs.entries()].filter(([p]) => /\/assets\//.test(p));
   const pdfDoc = assetDocs.find(([, d]) => d.mime === 'application/pdf' && d.name === 'lecture100.pdf');
   check('T1: 100-page import uploads exactly ONE file (the original PDF), no JPGs', newUploads.length === 1 && newUploads[0].mime === 'application/pdf', newUploads.map((u) => `${u.name} (${u.mime})`).join(', '));
+  check('T1: the PDF is in the board\'s own folder "Inkspace Files/Lecture PDF"', drivePath(newUploads[0]?.id) === 'Inkspace Files/Lecture PDF', drivePath(newUploads[0]?.id));
   check('T1: Drive file id + fingerprint stored in Firestore', !!pdfDoc && /^drive\d+$/.test(pdfDoc[1].driveFileId) && /^[0-9a-f]{64}$/.test(pdfDoc[1].sha256));
   const pageDocs = [...fsDocs.entries()].filter(([p, d]) => /\/elements\//.test(p) && d.type === 'pdfpage' && d.title === 'lecture100');
   check('T1: page arrangement stored as 100 small Firestore records', pageDocs.length === 100 && pageDocs.every(([, d]) => d.assetId === '' && JSON.stringify(d).length < 600), `largest ${Math.max(...pageDocs.map(([, d]) => JSON.stringify(d).length))} bytes`);
@@ -384,6 +408,10 @@ const idbKeys = (d, prefix) =>
     return got.filter(Boolean).length;
   }, oldPages.map((p) => p.assetId));
   check('T7: old PDF opens; its JPG pages still display (fetched from Drive)', oldPages.length === 3 && oldPages.every((p) => p.assetId) && jpgLocal >= 1, `${jpgLocal} old JPG page(s) loaded on this device`);
+  {
+    const old = drive.uploads.slice(0, 4).map((u) => drivePath(u.id));
+    check('T7: files uploaded by the old version move into "Inkspace Files/Old import" when the board is opened (nothing deleted)', old.length === 4 && old.every((p) => p === 'Inkspace Files/Old import') && drive.deletes === 0, old.join(', '));
+  }
   await L.page.screenshot({ path: OUT + '/sync-old-pdf.png' });
   await L.page.locator('header').getByRole('button', { name: 'More', exact: true }).click();
   await L.page.getByText('Pen, stylus & cursor').click();
@@ -415,6 +443,12 @@ const idbKeys = (d, prefix) =>
   await T.page.waitForFunction(() => document.body.innerText.includes('Saved a copy to Google Drive'), null, { timeout: 20000 }).catch(() => {});
   const exp = drive.uploads.slice(upBefore);
   check('T8: "Save a copy to Google Drive" uploads exactly one exported PDF, only when clicked', exp.length === 1 && exp[0].mime === 'application/pdf' && /exported/.test(exp[0].name), exp.map((u) => u.name).join(', '));
+  check('T8: the exported copy goes into the same board folder (no second folder made by the tablet)', drivePath(exp[0]?.id) === 'Inkspace Files/Lecture PDF' && [...drive.files.values()].filter((f) => f.appProperties.inkspaceBoardId && f.name === 'Lecture PDF').length === 1, drivePath(exp[0]?.id));
+  // renaming the board renames its folder on the next sync
+  await T.S(() => __inkspace.workspace.getState().rename(__inkspace.workspace.getState().currentBoardId, 'Lecture PDF (week 1)'));
+  await T.page.waitForFunction(() => __inkspace.sync.getState().pending === 0, null, { timeout: 20000 }).catch(() => {});
+  await T.page.waitForTimeout(1500);
+  check('T8: renaming the board renames its Drive folder', drivePath(exp[0]?.id) === 'Inkspace Files/Lecture PDF (week 1)', drivePath(exp[0]?.id));
 
   // ===== Test 9 + duplicates: what's in Drive =====
   const upB = drive.uploads.length;

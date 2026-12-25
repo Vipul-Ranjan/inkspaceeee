@@ -7,7 +7,7 @@ import { fb, firebaseConfigured, getDriveToken, OWNER_EMAIL } from './firebase';
 import { db, getAsset, getMeta, getOutbox, outboxCount, putAsset, putElements, removeOutbox, setMeta, type OutboxItem } from './db';
 import { onLocalChange } from './syncBus';
 import { setRemoteAssetFetcher, setRemoteShaLookup, sha256 } from './assets';
-import { DriveAuthError, downloadFromDrive, uploadToDrive } from './drive';
+import { DriveAuthError, downloadFromDrive, moveIntoBoardFolder, renameBoardFolder, uploadToDrive, type DriveTarget } from './drive';
 import { useBoard } from '../store/board';
 import { useWorkspace } from '../store/workspace';
 import type { CanvasElement, SyncState, WorkspaceNode } from '../types';
@@ -187,6 +187,7 @@ function watchBoard(boardId: string | null) {
         }
         if (max > since) await setMeta(key, max);
         markSynced();
+        void tidyBoardFiles(user.uid, boardId);
       },
       (err) => syncError(err),
     );
@@ -218,6 +219,8 @@ export async function pushNow() {
     // Page images made by older versions of the PDF importer are previews, not user files:
     // they're never uploaded (pages render from the original PDF instead). Existing ones are left alone.
     const previewIds = assetItems.length ? await legacyPreviewAssetIds() : new Set<string>();
+    // each file goes into its board's folder ("Inkspace Files/<board name>")
+    const boardOf = assetItems.length ? await assetBoards() : new Map<string, string>();
     for (const it of assetItems) {
       const a = await getAsset(it.id);
       if (!a || previewIds.has(it.id)) {
@@ -228,7 +231,7 @@ export async function pushNow() {
         let fileId = a.driveFileId;
         if (!fileId) {
           const sha = a.sha256 ?? (await sha256(a.blob));
-          fileId = await uploadToDrive(user.uid, a.blob, a.name || a.id, a.id, sha);
+          fileId = await uploadToDrive(user.uid, a.blob, a.name || a.id, a.id, sha, await driveTarget(boardOf.get(a.id)));
           await putAsset({ ...a, sha256: sha, driveFileId: fileId }, false);
           a.sha256 = sha;
         }
@@ -266,6 +269,11 @@ export async function pushNow() {
     }
     await commit();
     await removeOutbox(done);
+    if (getDriveToken()) {
+      // keep each board's Drive folder named like the board
+      const renamed = items.filter((i) => i.kind === 'node').map((i) => useWorkspace.getState().nodes[i.id]).filter((n) => n?.kind === 'board');
+      for (const n of renamed) await renameBoardFolder(user.uid, n.id, n.name).catch(() => {});
+    }
     await refreshPending();
     useSync.setState({ needsDrive, error: needsDrive ? 'Images/PDFs are waiting for Google Drive access' : null });
     markSynced();
@@ -311,6 +319,8 @@ async function fetchRemoteAsset(id: string) {
 
 export function driveReconnected() {
   useSync.setState({ needsDrive: false });
+  const { user } = useSync.getState();
+  if (user && watchedBoard) void tidyBoardFiles(user.uid, watchedBoard);
   schedulePush(100);
 }
 
@@ -355,6 +365,63 @@ async function reconcileSeed(uid: string) {
 }
 
 /** Ids of image files that older Inkspace versions generated as PDF page previews (referenced by pdfpage.assetId). */
+/** Which board each file (image, original PDF) is used on, from the elements stored on this device. */
+async function assetBoards() {
+  const map = new Map<string, string>();
+  const idb = await db();
+  let cur = await idb.transaction('elements').store.openCursor();
+  while (cur) {
+    const e = cur.value as CanvasElement & { assetId?: string; pdfAssetId?: string; legacyAssetId?: string };
+    // images: assetId; PDF pages: the original PDF, plus page pictures made by older versions
+    for (const id of [e.assetId, e.pdfAssetId, e.legacyAssetId]) if (id && (!map.has(id) || !e.deleted)) map.set(id, e.boardId);
+    cur = await cur.continue();
+  }
+  return map;
+}
+
+async function driveTarget(boardId: string | undefined): Promise<DriveTarget | undefined> {
+  if (!boardId) return undefined;
+  const name = useWorkspace.getState().nodes[boardId]?.name ?? ((await (await db()).get('nodes', boardId)) as WorkspaceNode | undefined)?.name;
+  return { boardId, boardName: name };
+}
+
+/**
+ * Files uploaded before boards had their own Drive folders sit directly in "Inkspace Files". Once per board and
+ * device, after the board has loaded, move that board's files into its folder (nothing is copied or deleted;
+ * files you moved elsewhere yourself are left alone). Retried on a later open if Drive isn't connected.
+ */
+const tidying = new Set<string>();
+async function tidyBoardFiles(uid: string, boardId: string) {
+  const flag = `driveBoardTidy:${uid}:${boardId}`;
+  if (tidying.has(flag) || !getDriveToken() || (await getMeta(flag))) return;
+  tidying.add(flag);
+  try {
+    const idb = await db();
+    const ids = new Set<string>();
+    for (const e of (await idb.getAllFromIndex('elements', 'byBoard', boardId)) as (CanvasElement & { assetId?: string; pdfAssetId?: string; legacyAssetId?: string })[])
+      for (const id of [e.assetId, e.pdfAssetId, e.legacyAssetId]) if (id) ids.add(id);
+    const f = fb()!;
+    const target = await driveTarget(boardId);
+    const seen = new Set<string>();
+    for (const id of ids) {
+      let fileId = (await idb.get('assets', id))?.driveFileId as string | undefined;
+      if (!fileId) {
+        const snap = await getDoc(doc(f.db, userPath(uid), 'assets', id));
+        fileId = snap.exists() ? (snap.data().driveFileId as string | undefined) : undefined;
+      }
+      if (!fileId || seen.has(fileId)) continue; // not uploaded yet: it will go straight into the folder
+      seen.add(fileId);
+      await moveIntoBoardFolder(uid, fileId, target!);
+    }
+    await setMeta(flag, Date.now());
+  } catch (e) {
+    if (e instanceof DriveAuthError) useSync.setState({ needsDrive: true });
+    else console.warn('Moving Drive files into the board folder failed', e);
+  } finally {
+    tidying.delete(flag);
+  }
+}
+
 async function legacyPreviewAssetIds() {
   const ids = new Set<string>();
   const idb = await db();
