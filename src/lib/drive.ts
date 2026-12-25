@@ -1,5 +1,7 @@
 import { clearDriveToken, getDriveToken } from './firebase';
-import { getMeta, setMeta } from './db';
+import { db, getMeta, setMeta } from './db';
+import { useWorkspace } from '../store/workspace';
+import type { WorkspaceNode } from '../types';
 
 /** Minimal Google Drive v3 client (REST, no SDK) for storing PDFs and images. */
 const API = 'https://www.googleapis.com/drive/v3';
@@ -35,72 +37,103 @@ async function rootFolder(uid: string): Promise<string> {
   if (cached) return cached;
   const query = encodeURIComponent(`name='Inkspace Files' and mimeType='${FOLDER}' and trashed=false`);
   const found = await (await call(`${API}/files?q=${query}&fields=files(id,appProperties)&spaces=drive`)).json();
-  // skip a board's own folder that happens to be called "Inkspace Files"
-  let id = (found.files as { id: string; appProperties?: Record<string, string> }[] | undefined)?.find((f) => !f.appProperties?.inkspaceBoardId)?.id;
+  // skip a notebook/board folder that happens to be called "Inkspace Files"
+  let id = (found.files as { id: string; appProperties?: Record<string, string> }[] | undefined)?.find((f) => !f.appProperties?.inkspaceBoardId && !f.appProperties?.inkspaceNodeId)?.id;
   if (!id) id = (await (await call(`${API}/files?fields=id`, json({ name: 'Inkspace Files', mimeType: FOLDER }))).json()).id as string;
   await setMeta(key, id);
   return id;
 }
 
-/** A board's own folder name: its name, made safe for Drive and shown the same on every device. */
-export function boardFolderName(name: string | undefined) {
-  return (name ?? '').replace(/[\u0000-\u001f/\\]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120) || 'Untitled board';
+/** A folder name for a notebook/folder/board: its name, made safe for Drive. */
+export function driveFolderName(name: string | undefined) {
+  return (name ?? '').replace(/[\u0000-\u001f/\\]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120) || 'Untitled';
+}
+
+async function nodeOf(id: string): Promise<WorkspaceNode | undefined> {
+  return useWorkspace.getState().nodes[id] ?? ((await (await db()).get('nodes', id)) as WorkspaceNode | undefined);
+}
+
+/** "Inkspace Files/Notebook/Sub-folder/Board" – the Drive path a board's files go to, as shown to the user. */
+export async function drivePathOf(nodeId: string | undefined) {
+  const names: string[] = [];
+  for (let id = nodeId, depth = 0; id && depth < 32; depth++) {
+    const n = await nodeOf(id);
+    if (!n) break;
+    names.unshift(driveFolderName(n.name));
+    id = n.parentId ?? undefined;
+  }
+  return ['Inkspace Files', ...names].join('/');
+}
+
+interface CachedFolder {
+  id: string;
+  name: string;
+  parent: string;
+}
+const cacheKey = (uid: string, nodeId: string) => `driveNodeFolder:${uid}:${nodeId}`;
+
+/**
+ * The Drive folder of a notebook, folder or board, inside its parent's folder – the same tree as the
+ * sidebar: "Inkspace Files/<notebook>/<folder>/<board>". Each folder carries the item's id, so every device
+ * finds the same one, and it is renamed/moved in Drive when the item is renamed/moved in the app.
+ */
+async function nodeFolder(uid: string, nodeId: string, depth = 0): Promise<string> {
+  const node = await nodeOf(nodeId);
+  const parent = node?.parentId && depth < 32 ? await nodeFolder(uid, node.parentId, depth + 1) : await rootFolder(uid);
+  const name = driveFolderName(node?.name);
+  const key = cacheKey(uid, nodeId);
+  let cached = await getMeta<CachedFolder>(key);
+  if (!cached) {
+    // a board folder made by the previous version (directly in "Inkspace Files")
+    const old = await getMeta<{ id: string; name: string }>(`driveBoardFolder:${uid}:${nodeId}`);
+    if (old) cached = { ...old, parent: await rootFolder(uid) };
+  }
+  if (!cached) {
+    const query = encodeURIComponent(
+      `mimeType='${FOLDER}' and (appProperties has { key='inkspaceNodeId' and value='${q(nodeId)}' } or appProperties has { key='inkspaceBoardId' and value='${q(nodeId)}' }) and trashed=false`,
+    );
+    const found = await (await call(`${API}/files?q=${query}&fields=files(id,name,parents)&spaces=drive`)).json();
+    const hit = found.files?.[0] as { id: string; name: string; parents?: string[] } | undefined;
+    if (hit) cached = { id: hit.id, name: hit.name, parent: hit.parents?.[0] ?? parent };
+  }
+  if (!cached) {
+    const id = (await (await call(`${API}/files?fields=id`, json({ name, mimeType: FOLDER, parents: [parent], appProperties: { inkspaceNodeId: nodeId } }))).json()).id as string;
+    cached = { id, name, parent };
+  } else if (cached.name !== name || cached.parent !== parent) {
+    const move = cached.parent !== parent ? `&addParents=${encodeURIComponent(parent)}&removeParents=${encodeURIComponent(cached.parent)}` : '';
+    await call(`${API}/files/${encodeURIComponent(cached.id)}?fields=id${move}`, { ...json({ name }), method: 'PATCH' });
+    cached = { id: cached.id, name, parent };
+  }
+  await setMeta(key, cached);
+  return cached.id;
 }
 
 /**
- * "Inkspace Files/<board name>": one folder per board, found again by the board's id (stored on the folder),
- * so it is reused on every device and follows the board when it is renamed.
+ * After a notebook/folder/board is renamed or moved in the app, rename/move its Drive folder to match.
+ * Only touches folders that already exist (nothing is created for items without files).
  */
-async function boardFolder(uid: string, boardId: string, boardName: string | undefined): Promise<string> {
-  const key = `driveBoardFolder:${uid}:${boardId}`;
-  const name = boardFolderName(boardName);
-  const cached = await getMeta<{ id: string; name: string }>(key);
-  if (cached) {
-    if (cached.name !== name) await renameFolder(key, cached.id, name);
-    return cached.id;
-  }
-  const parent = await rootFolder(uid);
-  const query = encodeURIComponent(`mimeType='${FOLDER}' and appProperties has { key='inkspaceBoardId' and value='${q(boardId)}' } and trashed=false`);
-  const found = await (await call(`${API}/files?q=${query}&fields=files(id,name)&spaces=drive`)).json();
-  const hit = found.files?.[0] as { id: string; name: string } | undefined;
-  if (hit) {
-    await setMeta(key, hit);
-    if (hit.name !== name) await renameFolder(key, hit.id, name);
-    return hit.id;
-  }
-  const id = (await (await call(`${API}/files?fields=id`, json({ name, mimeType: FOLDER, parents: [parent], appProperties: { inkspaceBoardId: boardId } }))).json()).id as string;
-  await setMeta(key, { id, name });
-  return id;
-}
-
-async function renameFolder(key: string, id: string, name: string) {
-  await call(`${API}/files/${encodeURIComponent(id)}?fields=id`, { ...json({ name }), method: 'PATCH' });
-  await setMeta(key, { id, name });
-}
-
-/** Keep a board's Drive folder named like the board (after a rename). Only touches folders that already exist. */
-export async function renameBoardFolder(uid: string, boardId: string, boardName: string | undefined) {
-  const key = `driveBoardFolder:${uid}:${boardId}`;
-  const cached = await getMeta<{ id: string; name: string }>(key);
-  const name = boardFolderName(boardName);
-  if (cached && cached.name !== name) await renameFolder(key, cached.id, name);
+export async function syncNodeFolder(uid: string, nodeId: string) {
+  if ((await getMeta(cacheKey(uid, nodeId))) || (await getMeta(`driveBoardFolder:${uid}:${nodeId}`))) await nodeFolder(uid, nodeId);
 }
 
 /** Where a file goes: its board's folder, or the top folder when it isn't on any board. */
 export interface DriveTarget {
   boardId?: string;
-  boardName?: string;
 }
-const targetFolder = (uid: string, t?: DriveTarget) => (t?.boardId ? boardFolder(uid, t.boardId, t.boardName) : rootFolder(uid));
+const targetFolder = (uid: string, t?: DriveTarget) => (t?.boardId ? nodeFolder(uid, t.boardId) : rootFolder(uid));
 
-/** A cached folder may have been deleted in Drive meanwhile: forget it and try once more. */
+/** A cached folder may have been deleted in Drive meanwhile: forget the folders on the way and try once more. */
 async function withFolder<T>(uid: string, t: DriveTarget | undefined, run: (folder: string) => Promise<T>): Promise<T> {
   try {
     return await run(await targetFolder(uid, t));
   } catch (e) {
     if (!/Drive error 404/.test((e as Error).message)) throw e;
     await setMeta('driveFolder:' + uid, undefined);
-    if (t?.boardId) await setMeta(`driveBoardFolder:${uid}:${t.boardId}`, undefined);
+    for (let id = t?.boardId, depth = 0; id && depth < 32; depth++) {
+      await setMeta(cacheKey(uid, id), undefined);
+      await setMeta(`driveBoardFolder:${uid}:${id}`, undefined);
+      id = (await nodeOf(id))?.parentId ?? undefined;
+    }
     return run(await targetFolder(uid, t));
   }
 }
@@ -142,7 +175,7 @@ export async function moveIntoBoardFolder(uid: string, fileId: string, target: D
   const root = await rootFolder(uid);
   const res = await fetchParents(fileId);
   if (!res || !res.includes(root)) return false;
-  const folder = await boardFolder(uid, target.boardId!, target.boardName);
+  const folder = await nodeFolder(uid, target.boardId!);
   await call(`${API}/files/${encodeURIComponent(fileId)}?addParents=${encodeURIComponent(folder)}&removeParents=${encodeURIComponent(root)}&fields=id`, { method: 'PATCH' });
   return true;
 }

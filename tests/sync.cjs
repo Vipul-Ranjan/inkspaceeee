@@ -128,11 +128,11 @@ async function driveRoute(route, ctxName) {
     const q = url.searchParams.get('q') || '';
     let files = [...drive.files.values()];
     const sha = /key='inkspaceSha256' and value='([0-9a-f]+)'/.exec(q)?.[1];
-    const board = /key='inkspaceBoardId' and value='([^']+)'/.exec(q)?.[1];
+    const board = /key='inkspace(?:Node|Board)Id' and value='([^']+)'/.exec(q)?.[1];
     const name = /name='([^']+)'/.exec(q)?.[1];
     if (sha) files = files.filter((f) => f.appProperties.inkspaceSha256 === sha);
-    else if (/vnd\.google-apps\.folder/.test(q)) files = files.filter((f) => f.mime === 'application/vnd.google-apps.folder' && (!board || f.appProperties.inkspaceBoardId === board) && (!name || f.name === name));
-    return json({ files: files.map((f) => ({ id: f.id, name: f.name, appProperties: f.appProperties })) });
+    else if (/vnd\.google-apps\.folder/.test(q)) files = files.filter((f) => f.mime === 'application/vnd.google-apps.folder' && (!board || (f.appProperties.inkspaceNodeId ?? f.appProperties.inkspaceBoardId) === board) && (!name || f.name === name));
+    return json({ files: files.map((f) => ({ id: f.id, name: f.name, appProperties: f.appProperties, parents: f.parents })) });
   }
   if (url.pathname === '/drive/v3/files' && req.method() === 'POST') {
     const meta = JSON.parse(req.postData() || '{}');
@@ -443,12 +443,53 @@ const idbKeys = (d, prefix) =>
   await T.page.waitForFunction(() => document.body.innerText.includes('Saved a copy to Google Drive'), null, { timeout: 20000 }).catch(() => {});
   const exp = drive.uploads.slice(upBefore);
   check('T8: "Save a copy to Google Drive" uploads exactly one exported PDF, only when clicked', exp.length === 1 && exp[0].mime === 'application/pdf' && /exported/.test(exp[0].name), exp.map((u) => u.name).join(', '));
-  check('T8: the exported copy goes into the same board folder (no second folder made by the tablet)', drivePath(exp[0]?.id) === 'Inkspace Files/Lecture PDF' && [...drive.files.values()].filter((f) => f.appProperties.inkspaceBoardId && f.name === 'Lecture PDF').length === 1, drivePath(exp[0]?.id));
+  check('T8: the exported copy goes into the same board folder (no second folder made by the tablet)', drivePath(exp[0]?.id) === 'Inkspace Files/Lecture PDF' && [...drive.files.values()].filter((f) => f.appProperties.inkspaceNodeId && f.name === 'Lecture PDF').length === 1, drivePath(exp[0]?.id));
   // renaming the board renames its folder on the next sync
   await T.S(() => __inkspace.workspace.getState().rename(__inkspace.workspace.getState().currentBoardId, 'Lecture PDF (week 1)'));
   await T.page.waitForFunction(() => __inkspace.sync.getState().pending === 0, null, { timeout: 20000 }).catch(() => {});
   await T.page.waitForTimeout(1500);
   check('T8: renaming the board renames its Drive folder', drivePath(exp[0]?.id) === 'Inkspace Files/Lecture PDF (week 1)', drivePath(exp[0]?.id));
+
+  // ===== Test 10: Drive folders follow the sidebar tree (notebook → folder → board) =====
+  {
+    const ids = await L.S(async () => {
+      const ws = __inkspace.workspace.getState();
+      const nb = await ws.create('notebook', null, 'Physics');
+      const fo = await ws.create('folder', nb.id, 'Week 1');
+      const bd = await ws.create('board', fo.id, 'Optics');
+      const other = await ws.create('notebook', null, 'Chemistry');
+      return { nb: nb.id, fo: fo.id, bd: bd.id, other: other.id };
+    });
+    await L.S((id) => __inkspace.workspace.getState().openBoard(id), ids.bd);
+    await L.page.waitForTimeout(600);
+    // a picture nobody uploaded before (random colour, so it isn't reused from Drive)
+    const png = await L.S(() => {
+      const c = document.createElement('canvas');
+      c.width = c.height = 40;
+      const g = c.getContext('2d');
+      g.fillStyle = `rgb(${(Math.random() * 255) | 0},${(Math.random() * 255) | 0},120)`;
+      g.fillRect(0, 0, 40, 40);
+      return c.toDataURL('image/png').split(',')[1];
+    });
+    fs.writeFileSync(OUT + '/drive-tree.png', Buffer.from(png, 'base64'));
+    const up0 = drive.uploads.length;
+    const [ic] = await Promise.all([L.page.waitForEvent('filechooser'), L.page.locator('button[title^="Insert image"]').click()]);
+    await ic.setFiles(OUT + '/drive-tree.png');
+    await L.page.waitForTimeout(800);
+    await settle(L);
+    const img = drive.uploads.slice(up0).find((u) => u.mime === 'image/png');
+    check('T10: a picture on a board inside notebook › folder goes to "Inkspace Files/Physics/Week 1/Optics"', drivePath(img?.id) === 'Inkspace Files/Physics/Week 1/Optics', drivePath(img?.id));
+    await L.S((id) => __inkspace.workspace.getState().rename(id, 'Physics 101'), ids.nb);
+    await settle(L);
+    await L.page.waitForTimeout(1200);
+    check('T10: renaming the notebook renames its Drive folder', drivePath(img?.id) === 'Inkspace Files/Physics 101/Week 1/Optics', drivePath(img?.id));
+    await L.S((a) => __inkspace.workspace.getState().move(a.bd, a.other), ids);
+    await settle(L);
+    await L.page.waitForTimeout(1200);
+    check('T10: moving the board to another notebook moves its Drive folder too', drivePath(img?.id) === 'Inkspace Files/Chemistry/Optics', drivePath(img?.id));
+    const optics = [...drive.files.values()].filter((f) => f.mime === 'application/vnd.google-apps.folder' && f.name === 'Optics');
+    check('T10: still one folder per item (moved, not copied)', optics.length === 1 && drive.deletes === 0);
+  }
 
   // ===== Test 9 + duplicates: what's in Drive =====
   const upB = drive.uploads.length;

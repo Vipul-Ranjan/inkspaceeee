@@ -6,7 +6,7 @@ import { canvasToBlob, renderElements } from './render2d';
 import { loadAssetBlob, loadImage } from './assets';
 import { useToasts } from './toast';
 import { ensureDriveAccess, fb, getDriveToken } from './firebase';
-import { boardFolderName, DriveAuthError, uploadExportToDrive } from './drive';
+import { DriveAuthError, drivePathOf, uploadExportToDrive } from './drive';
 import { download } from './pdf';
 import { viewportCenter } from './insert';
 import { pdfPageImage, pdfThumbnail, pdfDoc } from './pdfRender';
@@ -496,8 +496,8 @@ export async function exportPagesPdf(to: 'download' | 'drive' = 'download') {
       useToasts.getState().update(tid, 'Saving a copy to Google Drive…');
       const d = new Date();
       const stamp = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}.${String(d.getMinutes()).padStart(2, '0')}`; // local time
-      await uploadExportToDrive(user.uid, blob, `${name} (exported ${stamp}).pdf`, { boardId: ws.currentBoardId ?? undefined, boardName: name });
-      useToasts.getState().update(tid, `Saved a copy to Google Drive → “Inkspace Files/${boardFolderName(name)}”`, 'success', 5000);
+      await uploadExportToDrive(user.uid, blob, `${name} (exported ${stamp}).pdf`, { boardId: ws.currentBoardId ?? undefined });
+      useToasts.getState().update(tid, `Saved a copy to Google Drive → “${await drivePathOf(ws.currentBoardId ?? undefined)}”`, 'success', 5000);
     } else {
       download(blob, `${name}.pdf`);
       const note = drawnAsImages ? ` (${drawnAsImages} page${drawnAsImages > 1 ? 's' : ''} from a protected PDF saved as images)` : '';

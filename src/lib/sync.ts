@@ -7,7 +7,7 @@ import { fb, firebaseConfigured, getDriveToken, OWNER_EMAIL } from './firebase';
 import { db, getAsset, getMeta, getOutbox, outboxCount, putAsset, putElements, removeOutbox, setMeta, type OutboxItem } from './db';
 import { onLocalChange } from './syncBus';
 import { setRemoteAssetFetcher, setRemoteShaLookup, sha256 } from './assets';
-import { DriveAuthError, downloadFromDrive, moveIntoBoardFolder, renameBoardFolder, uploadToDrive, type DriveTarget } from './drive';
+import { DriveAuthError, downloadFromDrive, moveIntoBoardFolder, syncNodeFolder, uploadToDrive, type DriveTarget } from './drive';
 import { useBoard } from '../store/board';
 import { useWorkspace } from '../store/workspace';
 import type { CanvasElement, SyncState, WorkspaceNode } from '../types';
@@ -270,9 +270,9 @@ export async function pushNow() {
     await commit();
     await removeOutbox(done);
     if (getDriveToken()) {
-      // keep each board's Drive folder named like the board
-      const renamed = items.filter((i) => i.kind === 'node').map((i) => useWorkspace.getState().nodes[i.id]).filter((n) => n?.kind === 'board');
-      for (const n of renamed) await renameBoardFolder(user.uid, n.id, n.name).catch(() => {});
+      // notebooks/folders/boards renamed or moved in the app: rename/move their Drive folders to match
+      const changed = items.filter((i) => i.kind === 'node').map((i) => useWorkspace.getState().nodes[i.id]).filter((n) => n && !n.deleted);
+      for (const n of changed) await syncNodeFolder(user.uid, n.id).catch((e) => console.warn('Updating the Drive folder failed', e));
     }
     await refreshPending();
     useSync.setState({ needsDrive, error: needsDrive ? 'Images/PDFs are waiting for Google Drive access' : null });
@@ -380,9 +380,7 @@ async function assetBoards() {
 }
 
 async function driveTarget(boardId: string | undefined): Promise<DriveTarget | undefined> {
-  if (!boardId) return undefined;
-  const name = useWorkspace.getState().nodes[boardId]?.name ?? ((await (await db()).get('nodes', boardId)) as WorkspaceNode | undefined)?.name;
-  return { boardId, boardName: name };
+  return boardId ? { boardId } : undefined;
 }
 
 /**
@@ -393,9 +391,13 @@ async function driveTarget(boardId: string | undefined): Promise<DriveTarget | u
 const tidying = new Set<string>();
 async function tidyBoardFiles(uid: string, boardId: string) {
   const flag = `driveBoardTidy:${uid}:${boardId}`;
-  if (tidying.has(flag) || !getDriveToken() || (await getMeta(flag))) return;
+  if (tidying.has(flag) || !getDriveToken()) return;
   tidying.add(flag);
   try {
+    // put this board's folder (and its notebooks' folders) where the sidebar has them – e.g. folders made by the
+    // previous version sat directly in "Inkspace Files"
+    await syncNodeFolder(uid, boardId);
+    if (await getMeta(flag)) return;
     const idb = await db();
     const ids = new Set<string>();
     for (const e of (await idb.getAllFromIndex('elements', 'byBoard', boardId)) as (CanvasElement & { assetId?: string; pdfAssetId?: string; legacyAssetId?: string })[])

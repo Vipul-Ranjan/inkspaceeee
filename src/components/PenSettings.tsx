@@ -393,7 +393,7 @@ function StorageTab() {
       <div className="rounded-xl bg-slate-50 p-3 text-[12px] leading-relaxed dark:bg-white/5">
         <b>Where things are kept</b>
         <ul className="mt-1 list-disc pl-4 text-slate-600 dark:text-slate-300">
-          <li>Original PDFs and images you insert → your Google Drive (“Inkspace Files”, one folder per board), uploaded once.</li>
+          <li>Original PDFs and images you insert → your Google Drive (“Inkspace Files”, in the same notebook and board folders as the sidebar), uploaded once.</li>
           <li>Handwriting, page order, hidden pages, backgrounds → Firestore (small records).</li>
           <li>PDF page previews and thumbnails → this device only (re-created from the PDF whenever needed).</li>
           <li>Exported PDFs → downloaded; saved to Drive only when you press the Drive button.</li>
