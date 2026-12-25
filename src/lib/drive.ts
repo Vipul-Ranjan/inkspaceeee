@@ -30,6 +30,17 @@ const FOLDER = 'application/vnd.google-apps.folder';
 const q = (s: string) => s.replace(/\\/g, '\\\\').replace(/'/g, "\\'"); // quote a value inside a Drive query
 const json = (body: unknown) => ({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 
+/**
+ * Folder work runs one step at a time: uploading and tidying can happen together, and two lookups that both
+ * find "no folder yet" would otherwise each create one (duplicate folders).
+ */
+let folderQueue: Promise<unknown> = Promise.resolve();
+function serial<T>(job: () => Promise<T>): Promise<T> {
+  const run = folderQueue.then(job, job);
+  folderQueue = run.catch(() => {});
+  return run;
+}
+
 /** The top "Inkspace Files" folder. */
 async function rootFolder(uid: string): Promise<string> {
   const key = 'driveFolder:' + uid;
@@ -112,15 +123,85 @@ async function nodeFolder(uid: string, nodeId: string, depth = 0): Promise<strin
  * After a notebook/folder/board is renamed or moved in the app, rename/move its Drive folder to match.
  * Only touches folders that already exist (nothing is created for items without files).
  */
-export async function syncNodeFolder(uid: string, nodeId: string) {
-  if ((await getMeta(cacheKey(uid, nodeId))) || (await getMeta(`driveBoardFolder:${uid}:${nodeId}`))) await nodeFolder(uid, nodeId);
+export function syncNodeFolder(uid: string, nodeId: string) {
+  return serial(async () => {
+    if ((await getMeta(cacheKey(uid, nodeId))) || (await getMeta(`driveBoardFolder:${uid}:${nodeId}`))) await nodeFolder(uid, nodeId);
+  });
+}
+
+interface DriveFolder {
+  id: string;
+  name: string;
+  parents?: string[];
+  appProperties?: Record<string, string>;
+}
+async function listAll(query: string, fields: string): Promise<DriveFolder[]> {
+  const out: DriveFolder[] = [];
+  let page = '';
+  do {
+    const res = await (await call(`${API}/files?q=${encodeURIComponent(query)}&fields=nextPageToken,files(${fields})&pageSize=1000&spaces=drive${page ? `&pageToken=${encodeURIComponent(page)}` : ''}`)).json();
+    out.push(...((res.files ?? []) as DriveFolder[]));
+    page = res.nextPageToken ?? '';
+  } while (page);
+  return out;
+}
+
+/** Move everything inside `from` into `to`; then bin `from` if it ended up empty (recoverable from Drive's bin). */
+async function mergeFolder(from: string, to: string) {
+  for (const f of await listAll(`'${q(from)}' in parents and trashed=false`, 'id')) {
+    await call(`${API}/files/${encodeURIComponent(f.id)}?addParents=${encodeURIComponent(to)}&removeParents=${encodeURIComponent(from)}&fields=id`, { method: 'PATCH' });
+  }
+  if (!(await listAll(`'${q(from)}' in parents and trashed=false`, 'id')).length) {
+    await call(`${API}/files/${encodeURIComponent(from)}?fields=id`, { ...json({ trashed: true }), method: 'PATCH' });
+  }
+}
+
+/**
+ * Put every Inkspace folder in Drive where the sidebar has it: each notebook/folder/board folder inside its
+ * parent's folder, named like the item. Duplicate folders for the same item (or extra "Inkspace Files" folders)
+ * are merged into one. Items deleted in the app keep their folder untouched. Files are never deleted.
+ */
+export function arrangeDriveFolders(uid: string) {
+  return serial(async () => {
+    const folders = await listAll(`mimeType='${FOLDER}' and trashed=false`, 'id,name,parents,appProperties');
+    // 1. one "Inkspace Files"
+    const root = await rootFolder(uid);
+    for (const f of folders) {
+      if (f.id !== root && f.name === 'Inkspace Files' && !f.appProperties?.inkspaceNodeId && !f.appProperties?.inkspaceBoardId) await mergeFolder(f.id, root);
+    }
+    // 2. one folder per item, starting from what Drive really has
+    const byNode = new Map<string, DriveFolder[]>();
+    for (const f of folders) {
+      const nid = f.appProperties?.inkspaceNodeId ?? f.appProperties?.inkspaceBoardId;
+      if (nid) byNode.set(nid, [...(byNode.get(nid) ?? []), f]);
+    }
+    let fixed = 0;
+    for (const [nid, list] of byNode) {
+      const node = await nodeOf(nid);
+      if (!node || node.deleted) continue;
+      const cached = await getMeta<CachedFolder>(cacheKey(uid, nid));
+      const keep = list.find((f) => f.id === cached?.id) ?? list[0];
+      await setMeta(cacheKey(uid, nid), { id: keep.id, name: keep.name, parent: keep.parents?.[0] ?? root } satisfies CachedFolder);
+      for (const dup of list) if (dup !== keep) await mergeFolder(dup.id, keep.id);
+    }
+    // 3. rename/move into place (parents first, so children land in the right spot)
+    for (const nid of byNode.keys()) {
+      const node = await nodeOf(nid);
+      if (!node || node.deleted) continue;
+      const before = await getMeta<CachedFolder>(cacheKey(uid, nid));
+      await nodeFolder(uid, nid);
+      const after = await getMeta<CachedFolder>(cacheKey(uid, nid));
+      if (before?.parent !== after?.parent || before?.name !== after?.name) fixed++;
+    }
+    return fixed;
+  });
 }
 
 /** Where a file goes: its board's folder, or the top folder when it isn't on any board. */
 export interface DriveTarget {
   boardId?: string;
 }
-const targetFolder = (uid: string, t?: DriveTarget) => (t?.boardId ? nodeFolder(uid, t.boardId) : rootFolder(uid));
+const targetFolder = (uid: string, t?: DriveTarget) => serial(() => (t?.boardId ? nodeFolder(uid, t.boardId) : rootFolder(uid)));
 
 /** A cached folder may have been deleted in Drive meanwhile: forget the folders on the way and try once more. */
 async function withFolder<T>(uid: string, t: DriveTarget | undefined, run: (folder: string) => Promise<T>): Promise<T> {
@@ -128,6 +209,7 @@ async function withFolder<T>(uid: string, t: DriveTarget | undefined, run: (fold
     return await run(await targetFolder(uid, t));
   } catch (e) {
     if (!/Drive error 404/.test((e as Error).message)) throw e;
+    // a folder on the way was deleted in Drive: forget it and look again (from what Drive has)
     await setMeta('driveFolder:' + uid, undefined);
     for (let id = t?.boardId, depth = 0; id && depth < 32; depth++) {
       await setMeta(cacheKey(uid, id), undefined);
@@ -171,7 +253,10 @@ export async function uploadExportToDrive(uid: string, blob: Blob, name: string,
  * Move files uploaded before boards had their own folders out of "Inkspace Files" into their board's folder.
  * Files already somewhere else (moved by you, or used by another board) are left where they are.
  */
-export async function moveIntoBoardFolder(uid: string, fileId: string, target: DriveTarget) {
+export function moveIntoBoardFolder(uid: string, fileId: string, target: DriveTarget) {
+  return serial(() => moveIntoBoardFolderNow(uid, fileId, target));
+}
+async function moveIntoBoardFolderNow(uid: string, fileId: string, target: DriveTarget) {
   const root = await rootFolder(uid);
   const res = await fetchParents(fileId);
   if (!res || !res.includes(root)) return false;

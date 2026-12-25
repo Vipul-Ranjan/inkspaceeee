@@ -7,7 +7,7 @@ import { fb, firebaseConfigured, getDriveToken, OWNER_EMAIL } from './firebase';
 import { db, getAsset, getMeta, getOutbox, outboxCount, putAsset, putElements, removeOutbox, setMeta, type OutboxItem } from './db';
 import { onLocalChange } from './syncBus';
 import { setRemoteAssetFetcher, setRemoteShaLookup, sha256 } from './assets';
-import { DriveAuthError, downloadFromDrive, moveIntoBoardFolder, syncNodeFolder, uploadToDrive, type DriveTarget } from './drive';
+import { arrangeDriveFolders, DriveAuthError, downloadFromDrive, moveIntoBoardFolder, syncNodeFolder, uploadToDrive, type DriveTarget } from './drive';
 import { useBoard } from '../store/board';
 import { useWorkspace } from '../store/workspace';
 import type { CanvasElement, SyncState, WorkspaceNode } from '../types';
@@ -143,6 +143,7 @@ function watchNodes(uid: string) {
         if (incoming.length) useWorkspace.getState().applyRemote(incoming);
         if (max > since) await setMeta(sinceKey('nodes'), max);
         markSynced();
+        arrangeOnce(uid); // the sidebar is known now: put the Drive folders in the same places
       },
       (err) => syncError(err),
     );
@@ -273,6 +274,7 @@ export async function pushNow() {
       // notebooks/folders/boards renamed or moved in the app: rename/move their Drive folders to match
       const changed = items.filter((i) => i.kind === 'node').map((i) => useWorkspace.getState().nodes[i.id]).filter((n) => n && !n.deleted);
       for (const n of changed) await syncNodeFolder(user.uid, n.id).catch((e) => console.warn('Updating the Drive folder failed', e));
+      if (!needsDrive && useWorkspace.getState().ready) arrangeOnce(user.uid);
     }
     await refreshPending();
     useSync.setState({ needsDrive, error: needsDrive ? 'Images/PDFs are waiting for Google Drive access' : null });
@@ -320,6 +322,7 @@ async function fetchRemoteAsset(id: string) {
 export function driveReconnected() {
   useSync.setState({ needsDrive: false });
   const { user } = useSync.getState();
+  if (user) arrangeOnce(user.uid);
   if (user && watchedBoard) void tidyBoardFiles(user.uid, watchedBoard);
   schedulePush(100);
 }
@@ -381,6 +384,20 @@ async function assetBoards() {
 
 async function driveTarget(boardId: string | undefined): Promise<DriveTarget | undefined> {
   return boardId ? { boardId } : undefined;
+}
+
+/** Once per session: put every Inkspace folder in Drive where the sidebar has it (and merge duplicates). */
+let arrangedFor: string | null = null;
+function arrangeOnce(uid: string) {
+  if (arrangedFor === uid || !getDriveToken()) return;
+  arrangedFor = uid;
+  arrangeDriveFolders(uid)
+    .then((n) => n && console.info(`Drive: put ${n} folder(s) where the sidebar has them`))
+    .catch((e) => {
+      arrangedFor = null; // try again next time
+      if (e instanceof DriveAuthError) useSync.setState({ needsDrive: true });
+      else console.warn('Arranging Drive folders failed', e);
+    });
 }
 
 /**

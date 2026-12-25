@@ -108,6 +108,7 @@ async function driveRoute(route, ctxName) {
     if (!f) return route.fulfill({ status: 404, body: 'nf' });
     const meta = JSON.parse(req.postData() || '{}');
     if (meta.name) f.name = meta.name;
+    if (meta.trashed) f.trashed = true;
     const add = url.searchParams.get('addParents'), remove = url.searchParams.get('removeParents');
     if (remove) f.parents = f.parents.filter((x) => x !== remove);
     if (add) f.parents.push(add);
@@ -130,7 +131,10 @@ async function driveRoute(route, ctxName) {
     const sha = /key='inkspaceSha256' and value='([0-9a-f]+)'/.exec(q)?.[1];
     const board = /key='inkspace(?:Node|Board)Id' and value='([^']+)'/.exec(q)?.[1];
     const name = /name='([^']+)'/.exec(q)?.[1];
-    if (sha) files = files.filter((f) => f.appProperties.inkspaceSha256 === sha);
+    const inParent = /'([^']+)' in parents/.exec(q)?.[1];
+    if (/trashed=false/.test(q)) files = files.filter((f) => !f.trashed);
+    if (inParent) files = files.filter((f) => f.parents?.includes(inParent));
+    else if (sha) files = files.filter((f) => f.appProperties.inkspaceSha256 === sha);
     else if (/vnd\.google-apps\.folder/.test(q)) files = files.filter((f) => f.mime === 'application/vnd.google-apps.folder' && (!board || (f.appProperties.inkspaceNodeId ?? f.appProperties.inkspaceBoardId) === board) && (!name || f.name === name));
     return json({ files: files.map((f) => ({ id: f.id, name: f.name, appProperties: f.appProperties, parents: f.parents })) });
   }
@@ -489,6 +493,64 @@ const idbKeys = (d, prefix) =>
     check('T10: moving the board to another notebook moves its Drive folder too', drivePath(img?.id) === 'Inkspace Files/Chemistry/Optics', drivePath(img?.id));
     const optics = [...drive.files.values()].filter((f) => f.mime === 'application/vnd.google-apps.folder' && f.name === 'Optics');
     check('T10: still one folder per item (moved, not copied)', optics.length === 1 && drive.deletes === 0);
+  }
+
+  // ===== Test 11: a messy Drive gets put in order (folders left at the top by the previous version,
+  // duplicate folders for one item, a second "Inkspace Files") =====
+  {
+    const F = 'application/vnd.google-apps.folder';
+    const mk = (props) => {
+      const id = 'drive' + drive.nextId++;
+      drive.files.set(id, { id, mime: F, bytes: Buffer.alloc(0), appProperties: {}, parents: ['root'], ...props });
+      return id;
+    };
+    const file = (name, parent) => {
+      const id = 'drive' + drive.nextId++;
+      drive.files.set(id, { id, name, mime: 'image/png', bytes: Buffer.from('x'), appProperties: {}, parents: [parent] });
+      return id;
+    };
+    const root = [...drive.files.values()].find((f) => f.mime === F && f.name === 'Inkspace Files' && !f.appProperties.inkspaceNodeId).id;
+    const ids = await L.S(async () => {
+      const ws = __inkspace.workspace.getState();
+      const nb = await ws.create('notebook', null, 'Maths');
+      const bd = await ws.create('board', nb.id, 'Algebra');
+      return { nb: nb.id, bd: bd.id };
+    });
+    await settle(L);
+    // previous version: board folder directly in "Inkspace Files", tagged inkspaceBoardId
+    const old = mk({ name: 'Algebra', parents: [root], appProperties: { inkspaceBoardId: ids.bd } });
+    const f1 = file('a.png', old);
+    // a duplicate folder for the same board, made by two uploads at once
+    const dup = mk({ name: 'Algebra', parents: [root], appProperties: { inkspaceNodeId: ids.bd } });
+    const f2 = file('b.png', dup);
+    // a second "Inkspace Files" with a file in it
+    const root2 = mk({ name: 'Inkspace Files' });
+    const f3 = file('c.png', root2);
+    // a fresh device (no remembered folders) signs in: it arranges Drive like the sidebar
+    const P = await device('phone', 4190);
+    await signIn(P);
+    await settle(P);
+    await P.page.waitForTimeout(2500);
+    const keep = [old, dup].find((id) => !drive.files.get(id).trashed);
+    check('T11: board folder left at the top moves under its notebook "Inkspace Files/Maths/Algebra"', drivePath(f1) === 'Inkspace Files/Maths/Algebra', drivePath(f1));
+    check('T11: duplicate folders for one board are merged (files kept, empty duplicate binned)', drivePath(f2) === 'Inkspace Files/Maths/Algebra' && [old, dup].filter((id) => drive.files.get(id).trashed).length === 1 && !!keep, drivePath(f2));
+    check('T11: a second "Inkspace Files" is merged into the first', drivePath(f3) === 'Inkspace Files' && drive.files.get(f3).parents[0] === root && drive.files.get(root2).trashed === true, drivePath(f3));
+    check('T11: no files deleted', drive.deletes === 0 && [f1, f2, f3].every((id) => !drive.files.get(id).trashed));
+    const before = drive.patches;
+    await P.ctx.close();
+    const P2 = await device('phone-2', 4190);
+    await signIn(P2);
+    await settle(P2);
+    await P2.page.waitForTimeout(2000);
+    check('T11: once in order, nothing more is changed', drive.patches === before, `${drive.patches - before} change(s)`);
+    const per = {};
+    for (const f of drive.files.values()) {
+      const nid = f.appProperties.inkspaceNodeId ?? f.appProperties.inkspaceBoardId;
+      if (nid && !f.trashed) per[nid] = (per[nid] || 0) + 1;
+    }
+    const roots = [...drive.files.values()].filter((f) => f.name === 'Inkspace Files' && !f.trashed && !f.appProperties.inkspaceNodeId).length;
+    check('T11: across the whole run, every item has exactly one Drive folder and there is one "Inkspace Files"', Object.values(per).every((n) => n === 1) && roots === 1, JSON.stringify(Object.values(per)) + ` roots=${roots}`);
+    await P2.ctx.close();
   }
 
   // ===== Test 9 + duplicates: what's in Drive =====
