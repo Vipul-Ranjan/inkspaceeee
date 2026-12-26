@@ -43,6 +43,8 @@ interface Gesture {
   /** hold-to-snap: where the pen last came to rest (screen), and whether the stroke became a clean shape */
   hold?: { sx: number; sy: number };
   snapped?: boolean;
+  /** mouse / pen / touch – which kind of pointer started this gesture */
+  ptype?: string;
 }
 
 const MIN_SCALE = 0.05;
@@ -173,9 +175,19 @@ export function BoardCanvas() {
     const startPan = (e: PointerEvent, sx: number, sy: number) => {
       g.current = { ...g.current, mode: 'pan', pointerId: e.pointerId, lastSX: sx, lastSY: sy };
       el.style.cursor = 'grabbing';
+      try {
+        el.setPointerCapture(e.pointerId); // so letting go over a panel still ends the pan
+      } catch {
+        /* pointer already gone */
+      }
     };
 
     const onDown = (e: PointerEvent) => {
+      startGesture(e);
+      // remember which kind of pointer owns the new gesture
+      if (g.current.mode && g.current.pointerId === e.pointerId) g.current.ptype = e.pointerType;
+    };
+    const startGesture = (e: PointerEvent) => {
       if ((e.target as HTMLElement).closest('[data-overlay]')) return;
       const st = useBoard.getState();
       const { sx, sy } = localXY(e);
@@ -201,6 +213,9 @@ export function BoardCanvas() {
         if (st.pen.fingerMode === 'ignore') return;
         if (st.pen.fingerMode === 'navigate' && st.tool !== 'select') return startPan(e, sx, sy);
       }
+      // A stroke is still open although this pointer (or another mouse/pen – only one can be pressed) is going
+      // down again: its "lifted" event was lost. Finish it where it ended instead of continuing it from here.
+      if (g.current.mode && g.current.mode !== 'pinch' && (g.current.pointerId === e.pointerId || (g.current.ptype !== 'touch' && !isTouch(e)))) finishGesture(null);
       // a pen touching down ends any accidental palm pan
       if (e.pointerType === 'pen' && g.current.mode === 'pan' && g.current.pointerId !== e.pointerId) cancelGesture();
       if (g.current.mode && g.current.mode !== 'pan') return;
@@ -366,6 +381,11 @@ export function BoardCanvas() {
       }
 
       if (gs.pointerId !== e.pointerId || !gs.mode) return;
+      // a mouse/pen moving with nothing pressed has been lifted, even if that event never reached us
+      if (e.pointerType !== 'touch' && e.buttons === 0 && gs.mode !== 'pinch') {
+        finishGesture(null);
+        return;
+      }
 
       if (gs.mode === 'pan') {
         const c = st.camera;
@@ -469,8 +489,22 @@ export function BoardCanvas() {
       drawLive();
     };
 
-    const onUp = (e: PointerEvent) => {
-      if (isTouch(e)) {
+    const onUp = (e: PointerEvent) => finishGesture(e);
+    /** The pen/finger/mouse was lifted (e), or its lift was lost (null): finish the stroke where it ended. */
+    function finishGesture(e: PointerEvent | null) {
+      try {
+        endGesture(e);
+      } finally {
+        // never leave a stroke open, even if finishing it failed
+        if (g.current.mode && g.current.mode !== 'pinch' && (!e || g.current.pointerId === e.pointerId)) {
+          g.current = { ...g.current, mode: null, pointerId: -1, stroke: undefined };
+          useLive.getState().set({ preview: null, marquee: null });
+          drawLive();
+        }
+      }
+    }
+    function endGesture(e: PointerEvent | null) {
+      if (e && isTouch(e)) {
         touches.current.delete(e.pointerId);
         if (g.current.mode === 'pinch') {
           if (touches.current.size < 2) {
@@ -481,22 +515,22 @@ export function BoardCanvas() {
         }
       }
       const gs = g.current;
-      if (gs.pointerId !== e.pointerId || !gs.mode) return;
+      if (!gs.mode || (e && gs.pointerId !== e.pointerId)) return;
       clearTimeout(longPressTimer.current);
       clearTimeout(snapTimer.current);
       const st = useBoard.getState();
       try {
-        el.releasePointerCapture(e.pointerId);
+        el.releasePointerCapture(gs.pointerId);
       } catch {
         /* not captured */
       }
-      const isTap = e.pointerType === 'pen' && !gs.moved && gs.downAt !== undefined && performance.now() - gs.downAt < 250;
+      const isTap = !!e && e.pointerType === 'pen' && !gs.moved && gs.downAt !== undefined && performance.now() - gs.downAt < 250;
       const idsBefore = isTap ? new Set(Object.keys(st.elements)) : null;
 
       if (gs.mode === 'draw' && gs.stroke) {
         const s = gs.stroke;
         const sm = gs.smooth;
-        if (sm) {
+        if (sm && e) {
           // the pen's real lift-off position
           const up = toWorld(localXY(e).sx, localXY(e).sy);
           sm.rx = up.x;
@@ -524,10 +558,13 @@ export function BoardCanvas() {
         }
         useLive.getState().set({ marquee: null });
       } else if (gs.mode === 'shape') {
-        const w = toWorld(localXY(e).sx, localXY(e).sy);
-        const shape = buildShape(gs.startX, gs.startY, w.x, w.y, e.shiftKey, uid());
+        const prev = useLive.getState().preview;
         useLive.getState().set({ preview: null });
-        if (shape) st.commit([shape]);
+        if (e) {
+          const w = toWorld(localXY(e).sx, localXY(e).sy);
+          const shape = buildShape(gs.startX, gs.startY, w.x, w.y, e.shiftKey, uid());
+          if (shape) st.commit([shape]);
+        } else if (prev) st.commit([{ ...prev, id: uid() }]); // keep the shape as last seen
       } else if (gs.mode === 'lasso') {
         finishLasso();
       } else if (gs.mode === 'pan') {
@@ -536,7 +573,7 @@ export function BoardCanvas() {
       g.current = { ...g.current, mode: null, pointerId: -1, stroke: undefined };
       drawLive();
       // Double-tap with the pen tip on the same spot → configured action (default: pen ⇄ eraser)
-      if (isTap && idsBefore) {
+      if (isTap && idsBefore && e) {
         const { sx, sy } = localXY(e);
         const after = useBoard.getState();
         const created = Object.keys(after.elements).filter((id) => !idsBefore.has(id));
@@ -694,6 +731,9 @@ export function BoardCanvas() {
     const onWheel = (e: WheelEvent) => {
       if ((e.target as HTMLElement).closest('[data-overlay]')) return;
       e.preventDefault();
+      // don't scroll/zoom the board out from under a stroke that is being written or erased
+      const m = g.current.mode;
+      if (m === 'draw' || m === 'erase' || m === 'lasso' || m === 'shape' || m === 'marquee') return;
       const { sx, sy } = localXY(e);
       if (e.ctrlKey || e.metaKey) {
         zoomAt(sx, sy, Math.exp(-e.deltaY * (e.deltaMode === 1 ? 0.05 : 0.0025) * (e.ctrlKey && !e.metaKey && Math.abs(e.deltaY) < 50 ? 4 : 1)));
@@ -705,6 +745,17 @@ export function BoardCanvas() {
       }
     };
     const onLeave = () => useLive.getState().set({ cursor: null });
+    // the browser took the pointer away (or the window lost focus) without telling us it was lifted
+    const onLostCapture = (e: PointerEvent) => {
+      if (g.current.mode && g.current.mode !== 'pinch' && g.current.pointerId === e.pointerId) finishGesture(null);
+    };
+    const onBlur = () => {
+      if (g.current.mode === 'pinch') {
+        pinch.current = null;
+        g.current = { ...g.current, mode: null, pointerId: -1 };
+      } else if (g.current.mode) finishGesture(null);
+      touches.current.clear();
+    };
     const noMenu = (e: Event) => e.preventDefault();
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && laser.current.length) {
@@ -729,6 +780,8 @@ export function BoardCanvas() {
     el.addEventListener('pointerup', onUp);
     el.addEventListener('pointercancel', onUp);
     el.addEventListener('pointerleave', onLeave);
+    el.addEventListener('lostpointercapture', onLostCapture);
+    window.addEventListener('blur', onBlur);
     el.addEventListener('wheel', onWheel, { passive: false });
     el.addEventListener('contextmenu', noMenu);
     window.addEventListener('keydown', onKeyDown);
@@ -739,6 +792,8 @@ export function BoardCanvas() {
       el.removeEventListener('pointerup', onUp);
       el.removeEventListener('pointercancel', onUp);
       el.removeEventListener('pointerleave', onLeave);
+      el.removeEventListener('lostpointercapture', onLostCapture);
+      window.removeEventListener('blur', onBlur);
       el.removeEventListener('wheel', onWheel);
       el.removeEventListener('contextmenu', noMenu);
       window.removeEventListener('keydown', onKeyDown);
