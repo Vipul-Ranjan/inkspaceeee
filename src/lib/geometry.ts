@@ -221,6 +221,87 @@ export function splitStroke(el: StrokeElement, wx: number, wy: number, r: number
   return touched ? runs : null;
 }
 
+// ---------- eraser sweeping along a path ----------
+// The eraser covers everything within r of the line the pen swept in one movement (not just separate dots),
+// so fast swipes never leave gaps and each movement is checked in one pass.
+
+/** Distance between segments AB and CD (0 if they cross). */
+export function segSegDist(ax: number, ay: number, bx: number, by: number, cx: number, cy: number, dx: number, dy: number) {
+  const o = (px: number, py: number, qx: number, qy: number, rx: number, ry: number) => (qx - px) * (ry - py) - (qy - py) * (rx - px);
+  const d1 = o(cx, cy, dx, dy, ax, ay), d2 = o(cx, cy, dx, dy, bx, by), d3 = o(ax, ay, bx, by, cx, cy), d4 = o(ax, ay, bx, by, dx, dy);
+  if (((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))) return 0;
+  return Math.min(distToSeg(ax, ay, cx, cy, dx, dy), distToSeg(bx, by, cx, cy, dx, dy), distToSeg(cx, cy, ax, ay, bx, by), distToSeg(dx, dy, ax, ay, bx, by));
+}
+
+/** The eraser path [x0,y0, x1,y1, …] (world) in an element's own coordinates, and the radius scaled to match. */
+function localPath(el: CanvasElement, path: number[], r: number) {
+  const scale = Math.max(Math.abs(el.scaleX), Math.abs(el.scaleY)) || 1;
+  const lp: number[] = [];
+  for (let i = 0; i < path.length; i += 2) lp.push(...toLocal(el, path[i], path[i + 1]));
+  if (lp.length === 2) lp.push(lp[0], lp[1]); // a single touch: a zero-length segment
+  return { lp, lr: r / scale };
+}
+/** Distance from point (px,py) to the swept path. */
+function distToPath(px: number, py: number, lp: number[]) {
+  let m = Infinity;
+  for (let j = 0; j + 3 < lp.length; j += 2) m = Math.min(m, distToSeg(px, py, lp[j], lp[j + 1], lp[j + 2], lp[j + 3]));
+  return m;
+}
+/** Distance from segment (ax,ay)-(bx,by) to the swept path. */
+function segToPath(ax: number, ay: number, bx: number, by: number, lp: number[]) {
+  let m = Infinity;
+  for (let j = 0; j + 3 < lp.length; j += 2) m = Math.min(m, segSegDist(ax, ay, bx, by, lp[j], lp[j + 1], lp[j + 2], lp[j + 3]));
+  return m;
+}
+
+/** Does an eraser of radius r, swept along `path` (world, [x0,y0,x1,y1,…]), touch this element? */
+export function hitTestPath(el: CanvasElement, path: number[], r: number): boolean {
+  if (el.type === 'pdfpage' || el.type === 'page') return false; // erasers never remove pages
+  const { lp, lr } = localPath(el, path, r);
+  if (el.type === 'stroke') {
+    const p = el.points;
+    const tol = lr + el.size / 2;
+    if (p.length < 6) return distToPath(p[0], p[1], lp) <= tol;
+    for (let i = 0; i + 5 < p.length; i += 3) if (segToPath(p[i], p[i + 1], p[i + 3], p[i + 4], lp) <= tol) return true;
+    return false;
+  }
+  if (el.type === 'line' || el.type === 'arrow') return segToPath(el.points[0], el.points[1], el.points[2], el.points[3], lp) <= lr + el.size / 2 + 2;
+  // boxes (shapes, text, stickies, images): the path enters the box grown by r
+  const b = localBounds(el);
+  const x0 = b.x - lr, y0 = b.y - lr, x1 = b.x + b.w + lr, y1 = b.y + b.h + lr;
+  for (let j = 0; j < lp.length; j += 2) if (lp[j] >= x0 && lp[j] <= x1 && lp[j + 1] >= y0 && lp[j + 1] <= y1) return true;
+  for (let j = 0; j + 3 < lp.length; j += 2) {
+    const [ax, ay, bx, by] = [lp[j], lp[j + 1], lp[j + 2], lp[j + 3]];
+    if (segSegDist(ax, ay, bx, by, x0, y0, x1, y0) === 0 || segSegDist(ax, ay, bx, by, x1, y0, x1, y1) === 0 || segSegDist(ax, ay, bx, by, x1, y1, x0, y1) === 0 || segSegDist(ax, ay, bx, by, x0, y1, x0, y0) === 0) return true;
+  }
+  return false;
+}
+
+/**
+ * "Parts" eraser: cut away the parts of a stroke within r of the swept path. Returns the pieces that are left
+ * (each a points array), or null if the eraser didn't touch the stroke.
+ */
+export function splitStrokeAlong(el: StrokeElement, path: number[], r: number): number[][] | null {
+  const { lp, lr } = localPath(el, path, r);
+  const tol = lr + el.size / 3;
+  const p = el.points;
+  const runs: number[][] = [];
+  let cur: number[] = [];
+  let touched = false;
+  for (let i = 0; i < p.length; i += 3) {
+    const inside = distToPath(p[i], p[i + 1], lp) <= tol;
+    // the eraser can pass between two (sparse) points of the stroke
+    const crosses = !inside && cur.length >= 3 && segToPath(cur[cur.length - 3], cur[cur.length - 2], p[i], p[i + 1], lp) <= tol;
+    if (inside || crosses) {
+      touched = true;
+      if (cur.length >= 6) runs.push(cur);
+      cur = inside ? [] : [p[i], p[i + 1], p[i + 2]];
+    } else cur.push(p[i], p[i + 1], p[i + 2]);
+  }
+  if (cur.length >= 6) runs.push(cur);
+  return touched ? runs : null;
+}
+
 export function clamp(v: number, a: number, b: number) {
   return Math.max(a, Math.min(b, v));
 }

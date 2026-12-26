@@ -4,7 +4,7 @@ import Konva from 'konva';
 import { sortedElements, useBoard } from '../store/board';
 import { useWorkspace } from '../store/workspace';
 import type { Camera, CanvasElement, ShapeElement, StrokeElement, StrokeKind } from '../types';
-import { clamp, elementBounds, hitTest, intersects, splitStroke, strokePath, uid, type Rect as R } from '../lib/geometry';
+import { clamp, elementBounds, hitTest, hitTestPath, intersects, splitStrokeAlong, strokePath, uid, type Rect as R } from '../lib/geometry';
 import { ElementNode, displayColor } from './ElementNode';
 import { stageRef, useLive } from './liveStore';
 import { TextEditor } from './TextEditor';
@@ -35,6 +35,14 @@ interface Gesture {
   smooth?: { x: number; y: number; p: number; k: number; kp: number; rx: number; ry: number; rp: number };
   eraseBefore?: Map<string, CanvasElement>;
   eraseCreated?: Set<string>;
+  /**
+   * While erasing, the board data isn't touched until the pen lifts (that would rebuild the whole board on
+   * every movement): `work` is the board as it will be, erased items are hidden on the canvas (`hidden`),
+   * and pieces left by the "Parts" eraser are drawn on the live layer (`pieces`).
+   */
+  work?: Record<string, CanvasElement>;
+  hidden?: Set<string>;
+  pieces?: Map<string, { el: StrokeElement; dark: boolean }>;
   shift?: boolean;
   downAt?: number; // ms, for tap / long-press detection
   downSX?: number;
@@ -53,6 +61,7 @@ const MAX_SCALE = 8;
 export function BoardCanvas() {
   const containerRef = useRef<HTMLDivElement>(null);
   const liveLayerRef = useRef<Konva.Layer>(null);
+  const mainLayerRef = useRef<Konva.Layer>(null);
   const trRef = useRef<Konva.Transformer>(null);
   const [size, setSize] = useState({ w: 800, h: 600 });
   const g = useRef<Gesture>({ mode: null, pointerId: -1, startX: 0, startY: 0, lastSX: 0, lastSY: 0 });
@@ -123,6 +132,11 @@ export function BoardCanvas() {
     }
     return set;
   }, [visible, dark]);
+
+  const onLightRef = useRef(onLight);
+  onLightRef.current = onLight;
+  const darkRef = useRef(dark);
+  darkRef.current = dark;
 
   // ---------- helpers ----------
   const toWorld = useCallback((sx: number, sy: number) => {
@@ -311,8 +325,8 @@ export function BoardCanvas() {
         return;
       }
       if (tool === 'eraser') {
-        g.current = { mode: 'erase', pointerId: e.pointerId, startX: w.x, startY: w.y, lastSX: sx, lastSY: sy, eraseBefore: new Map(), eraseCreated: new Set(), ...down };
-        eraseAt(w.x, w.y);
+        g.current = { mode: 'erase', pointerId: e.pointerId, startX: w.x, startY: w.y, lastSX: sx, lastSY: sy, ...eraseState(), ...down };
+        eraseAlong([w.x, w.y]);
         return;
       }
       if (tool === 'laser') {
@@ -451,18 +465,16 @@ export function BoardCanvas() {
       }
       const w = toWorld(sx, sy);
       if (gs.mode === 'erase') {
+        // the whole path the eraser swept since the last movement, handled in one go (one redraw)
         const r = containerRef.current!.getBoundingClientRect();
-        const step = st.eraserSize / 3 / st.camera.scale;
+        const path = [gs.startX, gs.startY];
         for (const ce of samples) {
           const cw = toWorld(ce.clientX - r.left, ce.clientY - r.top);
-          // fill gaps between pointer samples so fast swipes don't skip ink
-          const dist = Math.hypot(cw.x - gs.startX, cw.y - gs.startY);
-          const n = Math.min(50, Math.floor(dist / step));
-          for (let i = 1; i <= n; i++) eraseAt(gs.startX + ((cw.x - gs.startX) * i) / (n + 1), gs.startY + ((cw.y - gs.startY) * i) / (n + 1));
-          eraseAt(cw.x, cw.y);
-          gs.startX = cw.x;
-          gs.startY = cw.y;
+          path.push(cw.x, cw.y);
         }
+        eraseAlong(path);
+        gs.startX = path[path.length - 2];
+        gs.startY = path[path.length - 1];
         return;
       }
       if (gs.mode === 'laser') {
@@ -616,7 +628,7 @@ export function BoardCanvas() {
       } else if (a === 'pan') {
         g.current = { ...gs, mode: 'pan', moved: true };
       } else if (a === 'eraser') {
-        g.current = { ...gs, mode: 'erase', eraseBefore: new Map(), eraseCreated: new Set(), moved: true };
+        g.current = { ...gs, mode: 'erase', ...eraseState(), moved: true };
       } else if (INSTANT_ACTIONS.includes(a)) {
         runInstant(a);
         g.current = { ...gs, mode: 'ignore', moved: true };
@@ -654,61 +666,112 @@ export function BoardCanvas() {
       return pdfMax > -1e9 ? pdfMax + 0.5 : min - 1;
     }
 
-    function eraseAt(wx: number, wy: number) {
-      const st = useBoard.getState();
-      const gs = g.current;
-      const r = st.eraserSize / 2 / st.camera.scale;
-      const els = st.elements;
-      let next: Record<string, CanvasElement> | null = null;
-      for (const x of Object.values(els)) {
-        if (x.locked || x.type === 'pdfpage' || x.type === 'page') continue;
-        if (!erasable(x, st.eraserTarget)) continue;
-        if (st.eraserMode === 'point' && x.type === 'stroke') {
-          if (!hitTest(x, wx, wy, r)) continue;
-          const runs = splitStroke(x, wx, wy, r);
-          if (!runs) continue;
-          next ??= { ...els };
-          if (!gs.eraseBefore!.has(x.id) && !gs.eraseCreated!.has(x.id)) gs.eraseBefore!.set(x.id, x);
-          delete next[x.id];
-          for (const run of runs) {
-            const nid = uid();
-            gs.eraseCreated!.add(nid);
-            next[nid] = { ...x, id: nid, points: run, updatedAt: Date.now() };
-          }
-        } else if (hitTest(x, wx, wy, r)) {
-          next ??= { ...els };
-          if (!gs.eraseCreated!.has(x.id)) gs.eraseBefore!.set(x.id, x);
-          delete next[x.id];
-        }
-      }
-      if (next) useBoard.setState({ elements: next });
-      useLive.getState().set({ cursor: { x: wx, y: wy, r } });
+    function eraseState() {
+      return { eraseBefore: new Map<string, CanvasElement>(), eraseCreated: new Set<string>(), work: { ...useBoard.getState().elements }, hidden: new Set<string>(), pieces: new Map() };
     }
 
+    /** The canvas node drawing each item, looked up once per eraser stroke. */
+    let nodeIndex: Map<string, Konva.Node> | null = null;
+    function nodeOf(id: string) {
+      if (!nodeIndex) {
+        nodeIndex = new Map();
+        for (const n of mainLayerRef.current?.getChildren() ?? []) if (n.id()) nodeIndex.set(n.id(), n);
+      }
+      return nodeIndex.get(id);
+    }
+
+    /** Erase everything the eraser touched while sweeping along `path` (world, [x0,y0,x1,y1,…]). */
+    function eraseAlong(path: number[]) {
+      const st = useBoard.getState();
+      const gs = g.current;
+      if (!gs.work) Object.assign(gs, eraseState());
+      const work = gs.work!;
+      const r = st.eraserSize / 2 / st.camera.scale;
+      // only items whose outline comes near the swept path are looked at closely
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (let i = 0; i < path.length; i += 2) {
+        x0 = Math.min(x0, path[i]); x1 = Math.max(x1, path[i]);
+        y0 = Math.min(y0, path[i + 1]); y1 = Math.max(y1, path[i + 1]);
+      }
+      const reach = { x: x0 - r - 50, y: y0 - r - 50, w: x1 - x0 + 2 * r + 100, h: y1 - y0 + 2 * r + 100 }; // + room for thick ink
+      const cache = boundsCache.current;
+      let hid = false, live = false;
+      const remove = (id: string) => {
+        delete work[id];
+        if (gs.pieces!.delete(id)) live = true; // a piece made earlier in this stroke
+        else {
+          gs.hidden!.add(id);
+          nodeOf(id)?.visible(false);
+          hid = true;
+        }
+      };
+      for (const id of Object.keys(work)) {
+        const x = work[id];
+        if (x.locked || x.type === 'pdfpage' || x.type === 'page') continue;
+        let c = cache.get(id);
+        if (!c || c.u !== x.updatedAt) {
+          c = { u: x.updatedAt, b: elementBounds(x) };
+          cache.set(id, c);
+        }
+        if (!intersects(c.b, reach)) continue;
+        if (!erasable(x, st.eraserTarget)) continue;
+        if (st.eraserMode === 'point' && x.type === 'stroke') {
+          const runs = splitStrokeAlong(x, path, r);
+          if (!runs) continue;
+          if (!gs.eraseCreated!.has(id) && !gs.eraseBefore!.has(id)) gs.eraseBefore!.set(id, x);
+          const dark = gs.pieces!.get(id)?.dark ?? (darkRef.current && !onLightRef.current.has(id));
+          remove(id);
+          for (const run of runs) {
+            const nid = uid();
+            const piece = { ...x, id: nid, points: run, updatedAt: Date.now() } as StrokeElement;
+            gs.eraseCreated!.add(nid);
+            work[nid] = piece;
+            gs.pieces!.set(nid, { el: piece, dark });
+            live = true;
+          }
+        } else if (hitTestPath(x, path, r)) {
+          if (!gs.eraseCreated!.has(id)) gs.eraseBefore!.set(id, x);
+          remove(id);
+        }
+      }
+      if (hid) mainLayerRef.current?.batchDraw();
+      useLive.getState().set({ cursor: { x: path[path.length - 2], y: path[path.length - 1], r } });
+      if (live) drawLive();
+    }
+
+    /** The pen lifted: save the eraser stroke to the board in one go (one undo step). */
     function finishErase() {
       const gs = g.current;
       const st = useBoard.getState();
-      if (!gs.eraseBefore || (!gs.eraseBefore.size && !gs.eraseCreated?.size)) return;
+      const hidden = gs.hidden;
+      const work = gs.work;
       const before: Record<string, CanvasElement | null> = {};
       const after: CanvasElement[] = [];
-      for (const [id, b] of gs.eraseBefore) {
+      for (const [id, b] of gs.eraseBefore ?? []) {
         before[id] = b;
         after.push({ ...b, deleted: true } as CanvasElement);
       }
-      for (const id of gs.eraseCreated!) {
-        const cur = st.elements[id];
+      for (const id of gs.eraseCreated ?? []) {
+        const cur = work?.[id];
         if (cur) {
           before[id] = null;
           after.push(cur);
         }
       }
-      // restore originals in the map so commit() computes a clean diff, then commit
-      const restored = { ...st.elements };
-      for (const [id, b] of gs.eraseBefore) restored[id] = b;
-      useBoard.setState({ elements: restored });
-      st.commit(after, { before });
       gs.eraseBefore = new Map();
       gs.eraseCreated = new Set();
+      gs.work = undefined;
+      gs.pieces = undefined;
+      gs.hidden = undefined;
+      nodeIndex = null;
+      if (after.length) st.commit(after, { before });
+      // anything hidden that is still on the board (nothing, normally) becomes visible again
+      if (hidden?.size) {
+        const els = useBoard.getState().elements;
+        for (const id of hidden) if (els[id]) stageRef.current?.findOne('#' + id)?.visible(true);
+        mainLayerRef.current?.batchDraw();
+      }
+      drawLive();
     }
 
     function runLaser() {
@@ -910,7 +973,7 @@ export function BoardCanvas() {
         scaleY={camera.scale}
         onPointerDown={onStagePointerDown}
       >
-        <Layer listening={!drawable}>
+        <Layer ref={mainLayerRef} listening={!drawable}>
           {visible.map((el) => (
             <ElementNode
               key={el.id}
@@ -946,6 +1009,20 @@ export function BoardCanvas() {
           <Shape
             sceneFunc={(ctx) => {
               const c = ctx._context;
+              // pieces left by the "Parts" eraser while the pen is still down
+              const pieces = g.current.pieces;
+              if (pieces?.size) {
+                for (const { el: pc, dark: dk } of pieces.values()) {
+                  c.save();
+                  c.translate(pc.x, pc.y);
+                  if (pc.rotation) c.rotate((pc.rotation * Math.PI) / 180);
+                  c.scale(pc.scaleX || 1, pc.scaleY || 1);
+                  c.globalAlpha = pc.opacity ?? 1;
+                  c.fillStyle = inkFill(c, displayColor(pc.color, dk), pc.kind, pc.variant as InkVariant | undefined);
+                  c.fill(strokePath(pc));
+                  c.restore();
+                }
+              }
               const s = g.current.stroke;
               if (s && s.points.length) {
                 c.save();
