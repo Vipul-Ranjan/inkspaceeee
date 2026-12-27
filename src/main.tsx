@@ -15,7 +15,7 @@ window.addEventListener('unhandledrejection', (e) => {
 
 installClipboard();
 // handy for debugging from DevTools: __inkspace.board.getState()
-(window as unknown as Record<string, unknown>).__inkspace = { board: (await import('./store/board')).useBoard, workspace: useWorkspace, sync: useSync };
+(window as unknown as Record<string, unknown>).__inkspace = { board: (await import('./store/board')).useBoard, workspace: useWorkspace, sync: useSync, live: (await import('./canvas/liveStore')).useLive };
 useWorkspace
   .getState()
   .init()

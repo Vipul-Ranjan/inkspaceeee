@@ -383,8 +383,8 @@ export function BoardCanvas() {
         }
       }
 
-      // eraser/pen hover cursor
-      if (!gs.mode || gs.mode === 'erase') {
+      // eraser/pen cursor drawn on the board: follows the pointer while hovering, erasing AND writing
+      if (!gs.mode || gs.mode === 'erase' || (gs.mode === 'draw' && gs.pointerId === e.pointerId)) {
         if (st.tool === 'eraser' || (penEraser(e) && st.stylus.second === 'eraser') || (e.pointerType === 'pen' && (e.buttons & 2) === 2 && st.stylus.barrel === 'eraser')) {
           const w = toWorld(sx, sy);
           useLive.getState().set({ cursor: { x: w.x, y: w.y, r: st.eraserSize / 2 / st.camera.scale } });
@@ -808,6 +808,19 @@ export function BoardCanvas() {
       }
     };
     const onLeave = () => useLive.getState().set({ cursor: null });
+    // The drawn cursor is kept in board units. When the board scrolls/zooms under a pointer that is not moving,
+    // move it so it stays under the pointer (same spot, same size on screen); a tool change removes it until
+    // the pointer moves again, so an eraser circle never lingers over the pen.
+    const offCursor = useBoard.subscribe((s, p) => {
+      const cur = useLive.getState().cursor;
+      if (!cur) return;
+      if (s.tool !== p.tool) return useLive.getState().set({ cursor: null });
+      if (s.camera === p.camera) return;
+      const a = p.camera, b = s.camera;
+      const sx = cur.x * a.scale + a.x, sy = cur.y * a.scale + a.y;
+      const keepOnPage = cur.brush && s.tool === 'highlighter'; // highlighter width is fixed on the page
+      useLive.getState().set({ cursor: { ...cur, x: (sx - b.x) / b.scale, y: (sy - b.y) / b.scale, r: keepOnPage ? cur.r : (cur.r * a.scale) / b.scale } });
+    });
     // the browser took the pointer away (or the window lost focus) without telling us it was lifted
     const onLostCapture = (e: PointerEvent) => {
       if (g.current.mode && g.current.mode !== 'pinch' && g.current.pointerId === e.pointerId) finishGesture(null);
@@ -850,6 +863,7 @@ export function BoardCanvas() {
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
     return () => {
+      offCursor();
       el.removeEventListener('pointerdown', onDown);
       el.removeEventListener('pointermove', onMove);
       el.removeEventListener('pointerup', onUp);
