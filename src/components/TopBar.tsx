@@ -311,7 +311,7 @@ const SHORTCUTS: [string, string][] = [
   ['L / A', 'Line / Arrow (Shift = snap 45°)'], ['R / O / D', 'Rectangle / Ellipse / Diamond (Shift = square)'], ['T', 'Text'], ['N', 'Sticky note'], ['K', 'Laser pointer'],
   ['Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y', 'Undo / Redo'], ['Ctrl+C / X / V', 'Copy / Cut / Paste (also images & PDFs)'], ['Ctrl+D', 'Duplicate'], ['Ctrl+A', 'Select all'],
   ['Delete / Backspace', 'Delete selection'], ['Arrows (Shift = 10×)', 'Nudge selection'], ['[ / ]', 'Send back / Bring front'], ['Ctrl+wheel / pinch', 'Zoom'], ['Wheel / two fingers', 'Pan'],
-  ['Ctrl+0 / Shift+1', 'Reset zoom / Zoom to fit'], ['Ctrl++ / Ctrl+-', 'Zoom in / out'], ['Ctrl+\\', 'Toggle sidebar'], ['PgUp / PgDn / Home / End', 'Previous / next / first / last page'],
+  ['Ctrl+0 / Shift+1', 'Reset zoom / Zoom to fit'], ['Ctrl++ / Ctrl+-', 'Zoom in / out'], ['Ctrl+\\', 'Toggle sidebar'], ['← → / ↑ ↓ (nothing selected) / PgUp / PgDn', 'Previous / next page'], ['Home / End', 'First / last page'], ['\\', 'Minimise / expand the toolbar'],
   ['Q', 'Previous tool'], ['1 – 9', 'Colour 1–9 of current tool'], [', / .', 'Thinner / thicker (eraser too)'], ['Esc', 'Deselect / finish typing'], ['Double-click', 'Edit text, sticky or shape label'],
 ];
 function ShortcutsDialog({ onClose }: { onClose: () => void }) {

@@ -123,7 +123,7 @@ const check = (name, ok, extra = '') => {
   };
   const laserPixels = (x, yy, w) =>
     S(([x, yy, w]) => {
-      const cnvs = document.querySelectorAll('[data-testid="canvas"] canvas');
+      const cnvs = document.querySelectorAll('[data-testid="canvas"] .konvajs-content canvas');
       const live = cnvs[cnvs.length - 1].getContext('2d');
       const r = window.devicePixelRatio || 1;
       const d = live.getImageData(x * r, (yy - 8) * r, w * r, 16 * r).data;
@@ -159,7 +159,7 @@ const check = (name, ok, extra = '') => {
   await laserStroke(700, 480, 900);
   await page.waitForTimeout(200);
   const green = await S(() => {
-    const cnvs = document.querySelectorAll('[data-testid="canvas"] canvas');
+    const cnvs = document.querySelectorAll('[data-testid="canvas"] .konvajs-content canvas');
     const r = window.devicePixelRatio || 1;
     const d = cnvs[cnvs.length - 1].getContext('2d').getImageData(750 * r, 475 * r, 50 * r, 10 * r).data;
     let g = 0;

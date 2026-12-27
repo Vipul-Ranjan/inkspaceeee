@@ -28,10 +28,10 @@ const check = (name, ok, extra = '') => {
   await S(() => __inkspace.board.getState().setTool('pen'));
   const box = await page.locator('[data-testid="canvas"]').boundingBox();
 
-  /** Opaque pixels on one of the Konva canvases (0 = elements, 1 = live layer). */
+  /** Opaque pixels on the elements canvas (0) or the canvas the stroke being written is drawn on ('ink'). */
   const inkPixels = (layer) =>
     S((layer) => {
-      const c = document.querySelectorAll('[data-testid="canvas"] canvas')[layer];
+      const c = layer === 'ink' ? document.querySelector('[data-testid="ink-canvas"]') : document.querySelectorAll('[data-testid="canvas"] .konvajs-content canvas')[layer];
       const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
       let n = 0;
       for (let i = 3; i < d.length; i += 4) if (d[i] > 128) n++;
@@ -51,7 +51,7 @@ const check = (name, ok, extra = '') => {
     await page.mouse.move(box.x + 304, y);
     await page.mouse.move(box.x + 308, y);
     await page.waitForTimeout(50);
-    const early = await inkPixels(1);
+    const early = await inkPixels('ink');
     // finish a 400 px line
     for (let i = 1; i <= 40; i++) await page.mouse.move(box.x + 308 + i * 10, y);
     await page.mouse.up();

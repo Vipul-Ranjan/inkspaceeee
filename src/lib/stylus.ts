@@ -46,7 +46,7 @@ export function shapePressure(p: number, prefs: PenPrefs) {
 }
 
 /** Actions that happen once on press (no drawing) vs. ones that apply while the button is held. */
-export const INSTANT_ACTIONS: StylusAction[] = ['undo', 'redo', 'toggle-eraser', 'prev-tool'];
+export const INSTANT_ACTIONS: StylusAction[] = ['undo', 'redo', 'toggle-eraser', 'prev-tool', 'prev-page', 'next-page'];
 
 export const ACTION_LABELS: Record<StylusAction, string> = {
   none: 'Do nothing',
@@ -58,4 +58,6 @@ export const ACTION_LABELS: Record<StylusAction, string> = {
   redo: 'Redo',
   'toggle-eraser': 'Switch pen ⇄ eraser',
   'prev-tool': 'Previous tool',
+  'prev-page': 'Previous page',
+  'next-page': 'Next page',
 };

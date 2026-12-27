@@ -184,6 +184,19 @@ export function currentPage(pages: AnyPage[], cam: { x: number; y: number; scale
   return best;
 }
 
+/** Go to the previous / next / first / last page from the one on screen. False if the board has no pages. */
+export function stepPage(to: 'prev' | 'next' | 'first' | 'last') {
+  const st = useBoard.getState();
+  const pages = orderedPages(st.elements);
+  if (!pages.length) return false;
+  const cnv = document.querySelector('[data-testid="canvas"]') as HTMLElement | null;
+  const cur = currentPage(pages, st.camera, cnv?.clientWidth ?? 800, cnv?.clientHeight ?? 600);
+  const i = cur ? pages.findIndex((p) => p.id === cur.id) : 0;
+  const j = to === 'first' ? 0 : to === 'last' ? pages.length - 1 : to === 'prev' ? Math.max(0, i - 1) : Math.min(pages.length - 1, i + 1);
+  goToPage(pages[j]);
+  return true;
+}
+
 // ---------- add / delete / duplicate / reorder ----------
 export interface NewPageOpts {
   bg?: BgSettings;

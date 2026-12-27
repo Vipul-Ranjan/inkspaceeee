@@ -87,6 +87,14 @@ function PenTab() {
         </span>
       </label>
       <label className="flex cursor-pointer items-start gap-3">
+        <input type="checkbox" className="mt-1 accent-brand-600" checked={pen.fastInk} onChange={(e) => st.setPrefs('pen', { fastInk: e.target.checked })} data-testid="fast-ink" />
+        <span>
+          <b className="text-[13px]">Fast ink</b>
+          <br />
+          <span className="text-[12px] text-slate-500">Draws the line you are writing on a low-latency layer, slightly ahead of the pen (the browser predicts where it is going), so ink keeps up with the pen – also while screen sharing. Only what you actually wrote is saved. Turn off if the line flickers on your device.</span>
+        </span>
+      </label>
+      <label className="flex cursor-pointer items-start gap-3">
         <input type="checkbox" className="mt-1 accent-brand-600" checked={shapeSnap} onChange={(e) => st.set({ shapeSnap: e.target.checked })} data-testid="shape-snap" />
         <span>
           <b className="text-[13px]">Hold to snap shapes</b>
@@ -142,12 +150,12 @@ function StylusTab() {
   const caps = useStylusCaps();
   const st = useBoard.getState();
   const options = (allowed: StylusAction[]) => allowed.map((a) => <option key={a} value={a}>{ACTION_LABELS[a]}</option>);
-  const all: StylusAction[] = ['none', 'eraser', 'lasso', 'pan', 'highlighter', 'undo', 'redo', 'toggle-eraser', 'prev-tool'];
+  const all: StylusAction[] = ['none', 'eraser', 'lasso', 'pan', 'highlighter', 'undo', 'redo', 'toggle-eraser', 'prev-tool', 'prev-page', 'next-page'];
   const rows: { key: keyof typeof stylus; label: string; detected: boolean | null; note: string; allowed: StylusAction[] }[] = [
     { key: 'barrel', label: 'Side button (press while writing)', detected: caps.barrel, note: 'Most Wacom, XP-Pen, Huion and Surface pens.', allowed: all },
     { key: 'second', label: 'Eraser end / second side button', detected: caps.eraserEnd || caps.secondButton, note: 'Pens with an eraser tip (Surface, Wacom) or a second button.', allowed: all },
     { key: 'longPress', label: 'Long press (hold still ~½ s, then drag)', detected: null, note: 'Works with any stylus – done by the app.', allowed: ['none', 'lasso', 'pan', 'eraser', 'undo', 'toggle-eraser'] },
-    { key: 'doubleTap', label: 'Double-tap the pen tip on the same spot', detected: null, note: 'Works with any stylus – done by the app. Two quick dots on the exact same spot trigger it.', allowed: ['none', 'toggle-eraser', 'undo', 'redo', 'prev-tool', 'lasso', 'highlighter'] },
+    { key: 'doubleTap', label: 'Double-tap the pen tip on the same spot', detected: null, note: 'Works with any stylus – done by the app. Two quick dots on the exact same spot trigger it.', allowed: ['none', 'toggle-eraser', 'undo', 'redo', 'prev-tool', 'next-page', 'prev-page', 'lasso', 'highlighter'] },
   ];
   return (
     <div className="space-y-5">

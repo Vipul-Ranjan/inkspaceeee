@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Layer, Rect, Shape, Stage, Transformer } from 'react-konva';
+import { Circle, Layer, Rect, Shape, Stage, Transformer } from 'react-konva';
 import Konva from 'konva';
 import { sortedElements, useBoard } from '../store/board';
 import { useWorkspace } from '../store/workspace';
@@ -15,6 +15,7 @@ import { recognizeShape } from '../lib/shapes';
 import { cssBackground, hexToRgb, rulingOf } from '../lib/patterns';
 import { inkFill, inkOpacity, type InkVariant } from '../lib/inks';
 import { INSTANT_ACTIONS, recordPen, shapePressure } from '../lib/stylus';
+import { stepPage } from '../lib/pages';
 import type { StylusAction, Tool } from '../types';
 
 Konva.dragButtons = [0];
@@ -63,6 +64,11 @@ export function BoardCanvas() {
   const liveLayerRef = useRef<Konva.Layer>(null);
   const mainLayerRef = useRef<Konva.Layer>(null);
   const trRef = useRef<Konva.Transformer>(null);
+  /** The stroke being written is drawn here (not on Konva): a low-latency canvas when "Fast ink" is on. */
+  const inkCanvas = useRef<HTMLCanvasElement | null>(null);
+  const inkCtx = useRef<CanvasRenderingContext2D | null>(null);
+  const inkHas = useRef(false);
+  const inkRaf = useRef(0);
   const [size, setSize] = useState({ w: 800, h: 600 });
   const g = useRef<Gesture>({ mode: null, pointerId: -1, startX: 0, startY: 0, lastSX: 0, lastSY: 0 });
   const touches = useRef(new Map<number, { x: number; y: number }>());
@@ -89,6 +95,12 @@ export function BoardCanvas() {
   const camera = useBoard((s) => s.camera);
   const background = useBoard((s) => s.bg);
   const editingId = useBoard((s) => s.editingId);
+  const editShape = useBoard((s) => s.editShape);
+  const fastInk = useBoard((s) => s.pen.fastInk);
+  const lineEdit = (() => {
+    const id = tool === 'select' ? (selected.length === 1 ? selected[0] : null) : editShape;
+    return id && isLine(elements[id]) ? id : null;
+  })();
   const dark = useWorkspace((s) => s.theme === 'dark');
 
   // ---------- sizing ----------
@@ -159,9 +171,12 @@ export function BoardCanvas() {
     const tr = trRef.current;
     const stage = stageRef.current;
     if (!tr || !stage) return;
-    const nodes = tool === 'select' ? selected.map((id) => stage.findOne('#' + id)).filter((n): n is Konva.Node => !!n) : [];
+    // select tool: the selection; drawing tools: the shape/line just drawn (resize it, then keep drawing)
+    let ids = tool === 'select' ? selected : editShape && elements[editShape] ? [editShape] : [];
+    if (ids.length === 1 && isLine(elements[ids[0]])) ids = []; // a single line/arrow gets end-point handles instead
+    const nodes = ids.map((id) => stage.findOne('#' + id)).filter((n): n is Konva.Node => !!n);
     tr.nodes(nodes);
-    const types = selected.map((id) => elements[id]?.type);
+    const types = ids.map((id) => elements[id]?.type);
     tr.keepRatio(types.some((t) => t === 'image' || t === 'pdfpage' || t === 'text'));
     tr.enabledAnchors(
       types.length === 1 && (types[0] === 'line' || types[0] === 'arrow')
@@ -169,7 +184,7 @@ export function BoardCanvas() {
         : ['top-left', 'top-center', 'top-right', 'middle-right', 'middle-left', 'bottom-left', 'bottom-center', 'bottom-right'],
     );
     tr.getLayer()?.batchDraw();
-  }, [selected, elements, tool, visible]);
+  }, [selected, elements, tool, visible, editShape]);
 
   // redraw hit graph when interactivity changes so the first click after a tool switch lands
   useEffect(() => {
@@ -177,7 +192,36 @@ export function BoardCanvas() {
   }, [tool]);
 
   // ---------- live layer drawing (in-progress strokes, laser, cursor) ----------
-  const drawLive = useCallback(() => liveLayerRef.current?.batchDraw(), []);
+  /** Draw the stroke being written (plus predicted points just ahead of the pen) on the ink canvas. */
+  const paintInk = useCallback((pred?: number[]) => {
+    const cnv = inkCanvas.current, c = inkCtx.current;
+    if (!cnv || !c) return;
+    const s = g.current.stroke;
+    if (!inkHas.current && !s) return;
+    c.setTransform(1, 0, 0, 1, 0, 0);
+    c.clearRect(0, 0, cnv.width, cnv.height);
+    inkHas.current = false;
+    if (!s || !s.points.length) return;
+    const cam = useBoard.getState().camera;
+    const r = cnv.width / Math.max(1, cnv.clientWidth);
+    c.setTransform(r * cam.scale, 0, 0, r * cam.scale, r * cam.x, r * cam.y);
+    c.globalAlpha = s.opacity;
+    c.fillStyle = inkFill(c, displayColor(s.color, darkRef.current), s.kind, s.variant as InkVariant | undefined);
+    const pts = pred && pred.length ? s.points.concat(pred) : s.points;
+    c.fill(strokePath({ id: 'live', updatedAt: 0, points: pts, kind: s.kind, size: s.size, pressure: s.pressure, variant: s.variant }, true));
+    c.globalAlpha = 1;
+    inkHas.current = true;
+  }, []);
+  const drawLive = useCallback(() => {
+    liveLayerRef.current?.batchDraw();
+    if (inkRaf.current) return;
+    inkRaf.current = requestAnimationFrame(() => {
+      inkRaf.current = 0;
+      if (g.current.stroke) return paintInk();
+      // the stroke was just saved: wipe it here only once the board shows it, so it never blinks
+      requestAnimationFrame(() => requestAnimationFrame(() => !g.current.stroke && paintInk()));
+    });
+  }, [paintInk]);
 
   // ---------- pointer handling (native, for stylus fidelity) ----------
   useEffect(() => {
@@ -253,6 +297,13 @@ export function BoardCanvas() {
       }
       if (st.editingId) return; // clicking outside the editor blurs it first
 
+      // the shape just drawn shows resize handles: grabbing one resizes it, anything else carries on drawing
+      if (st.editShape && st.tool !== 'select') {
+        const hit = stageRef.current?.getIntersection({ x: sx, y: sy });
+        if (hit && hit.hasName('_anchor')) return;
+        useBoard.setState({ editShape: null });
+      }
+
       const w = toWorld(sx, sy);
       const tool: Tool = action === 'eraser' ? 'eraser' : action === 'lasso' ? 'lasso' : action === 'highlighter' ? 'highlighter' : st.tool;
       const isPen = e.pointerType === 'pen';
@@ -260,6 +311,7 @@ export function BoardCanvas() {
       if (tool === 'select') {
         const stage = stageRef.current!;
         const hit = stage.getIntersection({ x: sx, y: sy });
+        if (hit && hit.hasName('_anchor')) return; // a resize / line-end handle: Konva drags it
         if (hit && (hit.findAncestor('.element') || hit.findAncestor('Transformer') || hit.getParent()?.className === 'Transformer')) return; // Konva handles
         // Fallback geometric hit-test (Konva's hit canvas can lag a frame right after a tool switch)
         const tol = 4 / st.camera.scale;
@@ -321,7 +373,8 @@ export function BoardCanvas() {
           },
           ...down,
         };
-        drawLive();
+        if (st.pen.fastInk) paintInk();
+        else drawLive();
         return;
       }
       if (tool === 'eraser') {
@@ -352,6 +405,31 @@ export function BoardCanvas() {
       }
       // shapes & lines
       g.current = { mode: 'shape', pointerId: e.pointerId, startX: w.x, startY: w.y, lastSX: sx, lastSY: sy };
+    };
+
+    /**
+     * Where the browser expects the pen to be over the next few milliseconds, smoothed like the real stroke:
+     * drawn as a short tail so the ink keeps up with a fast pen. Never saved – the lift uses real points only.
+     */
+    const predict = (e: PointerEvent, gs: Gesture, r: DOMRect): number[] | undefined => {
+      if (!gs.stroke || gs.snapped || typeof e.getPredictedEvents !== 'function') return;
+      const pe = e.getPredictedEvents();
+      if (!pe.length) return;
+      const pts = gs.stroke.points;
+      const sm = gs.smooth;
+      let x = sm ? sm.x : pts[pts.length - 3], y = sm ? sm.y : pts[pts.length - 2];
+      const p = pts[pts.length - 1];
+      const x0 = pts[pts.length - 3], y0 = pts[pts.length - 2];
+      const maxD = 40 / useBoard.getState().camera.scale; // never run more than ~40 px ahead
+      const out: number[] = [];
+      for (const ev of pe) {
+        const w = toWorld(ev.clientX - r.left, ev.clientY - r.top);
+        x = sm ? x + (w.x - x) * sm.k : w.x;
+        y = sm ? y + (w.y - y) * sm.k : w.y;
+        if (Math.hypot(x - x0, y - y0) > maxD) break;
+        out.push(x, y, p);
+      }
+      return out;
     };
 
     const onMove = (e: PointerEvent) => {
@@ -460,7 +538,8 @@ export function BoardCanvas() {
           const pid = gs.pointerId;
           snapTimer.current = window.setTimeout(() => trySnap(pid), 500);
         }
-        drawLive();
+        if (st.pen.fastInk) paintInk(predict(e, gs, r));
+        else drawLive();
         return;
       }
       const w = toWorld(sx, sy);
@@ -560,6 +639,7 @@ export function BoardCanvas() {
           ...(s.variant ? { variant: s.variant } : {}),
         };
         st.commit([stroke]);
+        if (gs.snapped) useBoard.setState({ editShape: stroke.id }); // a snapped shape gets resize handles
       } else if (gs.mode === 'erase') {
         finishErase();
       } else if (gs.mode === 'marquee') {
@@ -575,7 +655,10 @@ export function BoardCanvas() {
         if (e) {
           const w = toWorld(localXY(e).sx, localXY(e).sy);
           const shape = buildShape(gs.startX, gs.startY, w.x, w.y, e.shiftKey, uid());
-          if (shape) st.commit([shape]);
+          if (shape) {
+            st.commit([shape]);
+            useBoard.setState({ editShape: shape.id }); // handles appear: resize it straight away
+          }
         } else if (prev) st.commit([{ ...prev, id: uid() }]); // keep the shape as last seen
       } else if (gs.mode === 'lasso') {
         finishLasso();
@@ -612,6 +695,7 @@ export function BoardCanvas() {
       else if (a === 'redo') st.redo();
       else if (a === 'toggle-eraser') st.setTool(st.tool === 'eraser' ? (st.prevTool === 'eraser' ? 'pen' : st.prevTool) : 'eraser');
       else if (a === 'prev-tool') st.setTool(st.prevTool);
+      else if (a === 'next-page' || a === 'prev-page') stepPage(a === 'next-page' ? 'next' : 'prev');
     }
 
     function onLongPress(wx: number, wy: number) {
@@ -876,7 +960,17 @@ export function BoardCanvas() {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
     };
-  }, [toWorld, zoomAt, drawLive]);
+  }, [toWorld, zoomAt, drawLive, paintInk]);
+
+  // "desynchronized": the browser shows this canvas without waiting for the next composited frame
+  const inkRefCb = useCallback(
+    (c: HTMLCanvasElement | null) => {
+      inkCanvas.current = c;
+      inkCtx.current = c ? c.getContext('2d', { desynchronized: fastInk }) : null;
+      inkHas.current = false;
+    },
+    [fastInk],
+  );
 
   // ---------- Konva-level selection / drag / transform ----------
   const onStagePointerDown = (e: Konva.KonvaEventObject<PointerEvent>) => {
@@ -932,6 +1026,12 @@ export function BoardCanvas() {
         base.fontSize = Math.max(6, round(base.fontSize * Math.abs(sy), 1));
         base.scaleX = 1;
         base.scaleY = 1;
+      } else if (base.type === 'line' || base.type === 'arrow' || (base.type === 'stroke' && st.editShape === base.id)) {
+        // stretch the points, not the line: it keeps its width (and an arrow its head size)
+        const step = base.type === 'stroke' ? 3 : 2;
+        base.points = base.points.map((v, i) => (i % step === 0 ? round(v * sx) : i % step === 1 ? round(v * sy) : v));
+        base.scaleX = 1;
+        base.scaleY = 1;
       } else {
         base.scaleX = sx;
         base.scaleY = sy;
@@ -964,6 +1064,7 @@ export function BoardCanvas() {
       : inking ? cursorCss(cursorFor({ cursor: cursorPrefs }, pointerKind), cursorPrefs, tool === 'lasso' ? false : cursorPrefs.brushCircle) : 'crosshair';
 
   const bg = cssBackground(background, camera, dark, bgCustom);
+  const dpr = window.devicePixelRatio || 1;
   const drawable = tool !== 'select';
 
   return (
@@ -987,7 +1088,7 @@ export function BoardCanvas() {
         scaleY={camera.scale}
         onPointerDown={onStagePointerDown}
       >
-        <Layer ref={mainLayerRef} listening={!drawable}>
+        <Layer ref={mainLayerRef} listening={!drawable || !!editShape}>
           {visible.map((el) => (
             <ElementNode
               key={el.id}
@@ -1013,11 +1114,12 @@ export function BoardCanvas() {
             borderStrokeWidth={1.5}
             padding={4}
             ignoreStroke
-            shouldOverdrawWholeArea
+            shouldOverdrawWholeArea={!drawable}
             onTransformEnd={onTransformEnd}
             onDragEnd={onDragEnd}
-            boundBoxFunc={(o, n) => (Math.abs(n.width) < 6 || Math.abs(n.height) < 6 ? o : n)}
+            boundBoxFunc={(o, n) => ((Math.abs(n.width) < 6 && Math.abs(n.width) < Math.abs(o.width)) || (Math.abs(n.height) < 6 && Math.abs(n.height) < Math.abs(o.height)) ? o : n)}
           />
+          {lineEdit && <LineHandles id={lineEdit} />}
         </Layer>
         <Layer ref={liveLayerRef} listening={false}>
           <Shape
@@ -1036,14 +1138,6 @@ export function BoardCanvas() {
                   c.fill(strokePath(pc));
                   c.restore();
                 }
-              }
-              const s = g.current.stroke;
-              if (s && s.points.length) {
-                c.save();
-                c.globalAlpha = s.opacity;
-                c.fillStyle = inkFill(c, displayColor(s.color, dark), s.kind, s.variant as InkVariant | undefined);
-                c.fill(strokePath({ id: 'live', updatedAt: 0, points: s.points, kind: s.kind, size: s.size, pressure: s.pressure, variant: s.variant }, true));
-                c.restore();
               }
               const lp = lassoPts.current;
               if (lp.length >= 4) {
@@ -1089,8 +1183,70 @@ export function BoardCanvas() {
           <LiveOverlay dark={dark} />
         </Layer>
       </Stage>
+      <canvas
+        key={fastInk ? 'fast' : 'std'}
+        ref={inkRefCb}
+        data-testid="ink-canvas"
+        className="pointer-events-none absolute left-0 top-0"
+        width={Math.round(size.w * dpr)}
+        height={Math.round(size.h * dpr)}
+        style={{ width: size.w, height: size.h }}
+      />
       <TextEditor />
     </div>
+  );
+}
+
+const isLine = (e: CanvasElement | undefined): e is Extract<CanvasElement, { type: 'line' | 'arrow' }> => !!e && (e.type === 'line' || e.type === 'arrow');
+
+/** Both ends of a line/arrow on the board (its points through position, rotation and scale). */
+function lineEnds(el: Extract<CanvasElement, { type: 'line' | 'arrow' }>) {
+  const a = ((el.rotation || 0) * Math.PI) / 180, c = Math.cos(a), s = Math.sin(a);
+  const sx = el.scaleX || 1, sy = el.scaleY || 1;
+  const f = (px: number, py: number) => ({ x: el.x + c * px * sx - s * py * sy, y: el.y + s * px * sx + c * py * sy });
+  const p = el.points;
+  return [f(p[0], p[1]), f(p[p.length - 2], p[p.length - 1])];
+}
+
+/** Drag either end of a line or arrow (one undo step per drag). */
+function LineHandles({ id }: { id: string }) {
+  const el = useBoard((s) => s.elements[id]);
+  const scale = useBoard((s) => s.camera.scale);
+  const orig = useRef<CanvasElement | null>(null);
+  if (!isLine(el)) return null;
+  const drag = (i: number) => (e: Konva.KonvaEventObject<DragEvent>) => {
+    const st = useBoard.getState();
+    const cur = st.elements[id];
+    if (!isLine(cur)) return;
+    if (!orig.current) orig.current = cur;
+    const [a, b] = lineEnds(cur);
+    const p = { x: e.target.x(), y: e.target.y() };
+    const [p0, p1] = i === 0 ? [p, b] : [a, p];
+    const next = { ...cur, x: round(p0.x), y: round(p0.y), rotation: 0, scaleX: 1, scaleY: 1, points: [0, 0, round(p1.x - p0.x), round(p1.y - p0.y)] } as CanvasElement;
+    if (e.type === 'dragend') {
+      st.commit([next], { before: { [id]: orig.current } });
+      orig.current = null;
+    } else st.commit([next], { history: false });
+  };
+  return (
+    <>
+      {lineEnds(el).map((p, i) => (
+        <Circle
+          key={i}
+          name={`_anchor line-end-${i}`}
+          x={p.x}
+          y={p.y}
+          radius={6 / scale}
+          hitStrokeWidth={12 / scale}
+          fill="#ffffff"
+          stroke="#6366f1"
+          strokeWidth={1.5 / scale}
+          draggable
+          onDragMove={drag(i)}
+          onDragEnd={drag(i)}
+        />
+      ))}
+    </>
   );
 }
 

@@ -4,9 +4,8 @@ import { useWorkspace } from './store/workspace';
 import { useBoard } from './store/board';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
-import { Toolbar } from './components/Toolbar';
-import { SelectionBar } from './components/SelectionBar';
-import { Toasts, UpdatePrompt, ZoomControls } from './components/Overlays';
+import { ToolbarDock } from './components/Toolbar';
+import { PageNav, Toasts, UpdatePrompt, ZoomControls } from './components/Overlays';
 import { PagesPane } from './components/PagesPane';
 import { BoardCanvas } from './canvas/BoardCanvas';
 import { useShortcuts } from './lib/shortcuts';
@@ -45,11 +44,9 @@ export default function App() {
             <div className="relative h-full min-w-0 flex-1">
             <BoardCanvas />
             <TopBar />
-            <div className="pointer-events-none absolute inset-x-0 top-16 z-20 flex flex-col items-center gap-2 px-2 max-lg:top-[68px]">
-              <Toolbar />
-              <SelectionBar />
-            </div>
-            <div className="pointer-events-none absolute bottom-3 right-3 z-20">
+            <ToolbarDock />
+            <div className="pointer-events-none absolute bottom-3 right-3 z-20 flex items-center gap-2">
+              <PageNav />
               <ZoomControls />
             </div>
             {loading && <div className="absolute inset-0 z-10 flex items-center justify-center text-slate-400">Loading board…</div>}

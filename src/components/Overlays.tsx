@@ -1,4 +1,6 @@
-import { CheckCircle2, Info, Loader2, Maximize, Minus, Plus, XCircle } from 'lucide-react';
+import { CheckCircle2, ChevronLeft, ChevronRight, Info, Loader2, Maximize, Minus, Plus, XCircle } from 'lucide-react';
+import { useMemo } from 'react';
+import { currentPage, orderedPages, pageNumbers, stepPage } from '../lib/pages';
 import { useBoard } from '../store/board';
 import { useToasts } from '../lib/toast';
 import { elementBounds, unionBounds } from '../lib/geometry';
@@ -43,6 +45,33 @@ export function ZoomControls() {
       </IconButton>
       <IconButton title="Zoom to fit (Shift+1)" onClick={zoomToFit}>
         <Maximize size={16} />
+      </IconButton>
+    </div>
+  );
+}
+
+/** "‹ 3 / 12 ›": flip through the pages while the page list is hidden (also ← → keys and the pen buttons). */
+export function PageNav() {
+  const elements = useBoard((s) => s.elements);
+  const camera = useBoard((s) => s.camera);
+  const pages = useMemo(() => orderedPages(elements), [elements]);
+  const nums = useMemo(() => pageNumbers(pages), [pages]);
+  const paneOpen = useBoard((s) => s.showPages); // the page list has its own ‹ › buttons
+  if (!pages.length || paneOpen) return null;
+  const cnv = document.querySelector('[data-testid="canvas"]') as HTMLElement | null;
+  const cur = currentPage(pages, camera, cnv?.clientWidth ?? 800, cnv?.clientHeight ?? 600);
+  const i = cur ? pages.findIndex((p) => p.id === cur.id) : 0;
+  const total = nums.filter((n) => !n.includes('.')).length;
+  return (
+    <div data-overlay data-testid="page-flip" className="pointer-events-auto flex items-center gap-0.5 rounded-xl border border-slate-200 bg-white/95 p-1 shadow-float dark:border-white/10 dark:bg-[#1b1e25]/95">
+      <IconButton title="Previous page (← or PgUp)" disabled={i <= 0} onClick={() => stepPage('prev')} testid="page-flip-prev">
+        <ChevronLeft size={16} />
+      </IconButton>
+      <span data-testid="page-flip-label" title="Page on screen" className="min-w-[52px] text-center text-[12px] tabular-nums text-slate-600 dark:text-slate-300">
+        {nums[i]} / {total}
+      </span>
+      <IconButton title="Next page (→ or PgDn)" disabled={i >= pages.length - 1} onClick={() => stepPage('next')} testid="page-flip-next">
+        <ChevronRight size={16} />
       </IconButton>
     </div>
   );

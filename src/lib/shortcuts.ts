@@ -5,20 +5,8 @@ import type { Tool } from '../types';
 import { duplicateSelection } from './clipboard';
 import { resetZoom, zoomBy, zoomToFit } from '../components/Overlays';
 import { openShortcuts } from '../components/TopBar';
-import { currentPage, goToPage, orderedPages } from './pages';
+import { stepPage } from './pages';
 import { keyCombo } from './colorKeys';
-
-function pageStep(to: 'prev' | 'next' | 'first' | 'last') {
-  const st = useBoard.getState();
-  const pages = orderedPages(st.elements);
-  if (!pages.length) return false;
-  const cnv = document.querySelector('[data-testid="canvas"]') as HTMLElement;
-  const cur = currentPage(pages, st.camera, cnv.clientWidth, cnv.clientHeight);
-  const i = cur ? pages.findIndex((p) => p.id === cur.id) : 0;
-  const j = to === 'first' ? 0 : to === 'last' ? pages.length - 1 : to === 'prev' ? Math.max(0, i - 1) : Math.min(pages.length - 1, i + 1);
-  goToPage(pages[j]);
-  return true;
-}
 
 const KEYS: Record<string, Tool> = { s: 'lasso', v: 'select', h: 'hand', p: 'pen', b: 'pencil', m: 'highlighter', e: 'eraser', l: 'line', a: 'arrow', r: 'rect', o: 'ellipse', d: 'diamond', t: 'text', n: 'sticky', k: 'laser' };
 
@@ -59,7 +47,10 @@ export function useShortcuts() {
       if (e.key === '\\') return st.set({ toolbarMin: !st.toolbarMin });
       // pages
       const pageKeys: Record<string, 'prev' | 'next' | 'first' | 'last'> = { PageUp: 'prev', PageDown: 'next', Home: 'first', End: 'last' };
-      if (pageKeys[e.key] && pageStep(pageKeys[e.key])) return e.preventDefault();
+      if (pageKeys[e.key] && stepPage(pageKeys[e.key])) return e.preventDefault();
+      // arrow keys flip pages when nothing is selected (with a selection they nudge it, below)
+      const arrows: Record<string, 'prev' | 'next'> = { ArrowLeft: 'prev', ArrowUp: 'prev', ArrowRight: 'next', ArrowDown: 'next' };
+      if (arrows[e.key] && !st.selected.length && !e.shiftKey && !e.altKey && stepPage(arrows[e.key])) return e.preventDefault();
       // quick tool / colour / size keys (handy for tablet express keys)
       if (k === 'q') return st.setTool(st.prevTool);
       if (e.key === ',' || e.key === '.') {
@@ -69,7 +60,7 @@ export function useShortcuts() {
         return st.setStyle(inkKey, { size: Math.round(next * 2) / 2 });
       }
       if (e.key === '?') return openShortcuts();
-      if (e.key === 'Escape') return useBoard.setState({ selected: [], editingId: null });
+      if (e.key === 'Escape') return useBoard.setState({ selected: [], editingId: null, editShape: null });
       if ((e.key === 'Delete' || e.key === 'Backspace') && st.selected.length) return (e.preventDefault(), st.remove(st.selected));
       if (st.selected.length && e.key.startsWith('Arrow')) {
         e.preventDefault();

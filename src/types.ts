@@ -199,7 +199,7 @@ export interface BgSettings {
   show?: boolean; // false = paper only, pattern hidden
 }
 export type CursorStyle = 'crosshair' | 'dot' | 'circle' | 'arrow' | 'none';
-export type StylusAction = 'none' | 'eraser' | 'lasso' | 'pan' | 'highlighter' | 'undo' | 'redo' | 'toggle-eraser' | 'prev-tool';
+export type StylusAction = 'none' | 'eraser' | 'lasso' | 'pan' | 'highlighter' | 'undo' | 'redo' | 'toggle-eraser' | 'prev-tool' | 'prev-page' | 'next-page';
 export type FingerMode = 'draw' | 'navigate' | 'ignore';
 
 export interface Camera {

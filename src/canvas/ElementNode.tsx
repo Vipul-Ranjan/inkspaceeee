@@ -1,4 +1,4 @@
-import { memo } from 'react';
+import { memo, useLayoutEffect, useRef } from 'react';
 import { Arrow, Ellipse, Group, Image as KImage, Line, Rect, Shape, Text } from 'react-konva';
 import type Konva from 'konva';
 import type { CanvasElement, StrokeElement } from '../types';
@@ -29,9 +29,33 @@ export function displayColor(c: string, dark: boolean) {
   return c;
 }
 
+/** The stroke's own box (points ± half the line width): Konva can't measure a custom-drawn shape itself. */
+function strokeBox(el: StrokeElement) {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  const p = el.points;
+  for (let i = 0; i < p.length; i += 3) {
+    if (p[i] < x0) x0 = p[i];
+    if (p[i] > x1) x1 = p[i];
+    if (p[i + 1] < y0) y0 = p[i + 1];
+    if (p[i + 1] > y1) y1 = p[i + 1];
+  }
+  if (x0 === Infinity) return { x: 0, y: 0, width: 0, height: 0 };
+  const m = el.size / 2;
+  return { x: x0 - m, y: y0 - m, width: x1 - x0 + 2 * m, height: y1 - y0 + 2 * m };
+}
+
 function StrokeShape({ el, dark }: { el: StrokeElement; dark: boolean }) {
+  const ref = useRef<Konva.Shape>(null);
+  // so selection handles / resizing surround the ink instead of collapsing to a point
+  useLayoutEffect(() => {
+    const n = ref.current;
+    if (!n) return;
+    const box = strokeBox(el);
+    n.getSelfRect = () => box;
+  }, [el]);
   return (
     <Shape
+      ref={ref}
       opacity={el.opacity}
       perfectDrawEnabled={false}
       sceneFunc={(ctx) => {

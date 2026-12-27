@@ -49,6 +49,8 @@ export interface PenPrefs {
   curve: 'soft' | 'linear' | 'firm';
   fingerMode: FingerMode;
   palmRejection: boolean;
+  /** Fast ink: the stroke being written is drawn on a low-latency canvas, a little ahead of the pen (prediction). */
+  fastInk: boolean;
 }
 
 interface BoardState {
@@ -79,6 +81,12 @@ interface BoardState {
   /** After a long-press lasso, clicking empty space returns to this tool. */
   returnTool: Tool | null;
   showPages: boolean;
+  /** Where the user dragged the toolbar (px from the board's top-left); null = centred at the top. */
+  toolbarPos: { x: number; y: number } | null;
+  /** Toolbar laid out as a column instead of a row. */
+  toolbarVertical: boolean;
+  /** A shape or line just drawn: it shows resize handles while the drawing tool stays active. */
+  editShape: string | null;
   /** Per-device preferences (not synced: a tablet and a laptop usually want different ones). */
   cursor: CursorPrefs;
   stylus: StylusPrefs;
@@ -178,10 +186,13 @@ export const useBoard = create<BoardState>((set, get) => ({
   prevTool: 'select',
   returnTool: null,
   showPages: savedPrefs.showPages ?? true,
+  toolbarPos: savedPrefs.toolbarPos && typeof savedPrefs.toolbarPos.x === 'number' ? savedPrefs.toolbarPos : null,
+  toolbarVertical: savedPrefs.toolbarVertical ?? false,
+  editShape: null,
   cursor: { style: 'crosshair', stylusStyle: 'same', size: 16, color: '#111827', brushCircle: true, ...(savedPrefs.cursor ?? {}) },
   stylus: { barrel: 'eraser', second: 'eraser', longPress: 'lasso', doubleTap: 'toggle-eraser', ...(savedPrefs.stylus ?? {}) },
   laser: { duration: 900, color: '#ef4444', ...(savedPrefs.laser ?? {}) },
-  pen: { sensitivity: 1, curve: 'linear', fingerMode: savedPrefs.penOnly ? 'navigate' : 'draw', palmRejection: true, ...(savedPrefs.pen ?? {}) },
+  pen: { sensitivity: 1, curve: 'linear', fingerMode: savedPrefs.penOnly ? 'navigate' : 'draw', palmRejection: true, fastInk: true, ...(savedPrefs.pen ?? {}) },
   camera: { x: 0, y: 0, scale: 1 },
   undoStack: [],
   redoStack: [],
@@ -193,7 +204,7 @@ export const useBoard = create<BoardState>((set, get) => ({
 
   async load(boardId, bgInfo) {
     await get().flush();
-    set({ loading: true, boardId, selected: [], editingId: null, undoStack: [], redoStack: [] });
+    set({ loading: true, boardId, selected: [], editingId: null, editShape: null, undoStack: [], redoStack: [] });
     const els = await getBoardElements(boardId);
     if (get().boardId !== boardId) return;
     stored.clear();
@@ -300,7 +311,7 @@ export const useBoard = create<BoardState>((set, get) => ({
       b ? ({ ...b, deleted: false } as CanvasElement) : ({ ...entry.after[id], deleted: true } as CanvasElement),
     );
     get().commit(restore, { history: false });
-    set({ undoStack: undoStack.slice(0, -1), redoStack: [...redoStack, entry], selected: [] });
+    set({ undoStack: undoStack.slice(0, -1), redoStack: [...redoStack, entry], selected: [], editShape: null });
   },
 
   redo() {
@@ -308,10 +319,10 @@ export const useBoard = create<BoardState>((set, get) => ({
     const entry = redoStack[redoStack.length - 1];
     if (!entry) return;
     get().commit(Object.values(entry.after), { history: false });
-    set({ redoStack: redoStack.slice(0, -1), undoStack: [...undoStack, entry] });
+    set({ redoStack: redoStack.slice(0, -1), undoStack: [...undoStack, entry], editShape: null });
   },
 
-  setTool: (tool) => set({ tool, prevTool: tool !== get().tool ? get().tool : get().prevTool, selected: tool === 'select' ? get().selected : [], editingId: null }),
+  setTool: (tool) => set({ tool, prevTool: tool !== get().tool ? get().tool : get().prevTool, selected: tool === 'select' ? (get().editShape && get().elements[get().editShape!] ? [get().editShape!] : get().selected) : [], editingId: null, editShape: null, returnTool: tool === get().tool ? get().returnTool : null }),
   setSelected: (selected) => set({ selected }),
   setCamera(camera) {
     set({ camera });
@@ -374,7 +385,7 @@ function saveCamDebounced(id: string, c: Camera) {
 
 function persistPrefs() {
   const s = useBoard.getState();
-  localStorage.setItem('ink.prefs', JSON.stringify({ styles: s.styles, eraserMode: s.eraserMode, eraserSize: s.eraserSize, eraserTarget: s.eraserTarget, toolbarMin: s.toolbarMin, recentColors: s.recentColors, colorKeys: s.colorKeys, shapeSnap: s.shapeSnap, straightHighlight: s.straightHighlight, showPages: s.showPages, cursor: s.cursor, stylus: s.stylus, pen: s.pen, laser: s.laser }));
+  localStorage.setItem('ink.prefs', JSON.stringify({ styles: s.styles, eraserMode: s.eraserMode, eraserSize: s.eraserSize, eraserTarget: s.eraserTarget, toolbarMin: s.toolbarMin, recentColors: s.recentColors, colorKeys: s.colorKeys, shapeSnap: s.shapeSnap, straightHighlight: s.straightHighlight, showPages: s.showPages, toolbarPos: s.toolbarPos, toolbarVertical: s.toolbarVertical, cursor: s.cursor, stylus: s.stylus, pen: s.pen, laser: s.laser }));
 }
 
 // Flush immediately when the tab is hidden / closed so a refresh never loses strokes.
